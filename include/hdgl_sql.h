@@ -46,6 +46,10 @@
  *   any other  a = b  join                        -> hash join
  *   everything else                               -> nested loop
  *
+ * Prepared statements (hdgl_prepare/bind/run) parse once; a prepared SELECT
+ * that pins a key keeps its plan between runs (the key lane). Rows are
+ * decoded once into schema column order and cached on the record.
+ *
  * Single-threaded, like the store underneath.
  */
 #ifndef HDGL_SQL_H
@@ -81,6 +85,19 @@ void hdgl_close(hdgl_db *db);
 int  hdgl_exec(hdgl_db *db, const char *sql, hdgl_callback cb, void *user, char **errmsg);
 
 void hdgl_free(void *p);
+
+/* Prepared statements: parsed once, run many times with new bindings.
+ * Parameters are ? (numbered left to right) or ?N (1-based). Bound text is
+ * copied. hdgl_run() calls cb per row, like hdgl_exec(). */
+typedef struct hdgl_stmt hdgl_stmt;
+int  hdgl_prepare(hdgl_db *db, const char *sql, hdgl_stmt **out, char **errmsg);
+int  hdgl_bind_count(hdgl_stmt *st);
+int  hdgl_bind_null(hdgl_stmt *st, int i);
+int  hdgl_bind_int(hdgl_stmt *st, int i, long long v);
+int  hdgl_bind_double(hdgl_stmt *st, int i, double v);
+int  hdgl_bind_text(hdgl_stmt *st, int i, const char *s, int len);   /* len < 0: strlen */
+int  hdgl_run(hdgl_stmt *st, hdgl_callback cb, void *user, char **errmsg);
+void hdgl_finalize(hdgl_stmt *st);
 
 /* Rows written by the last INSERT/UPDATE/DELETE. */
 int  hdgl_changes(hdgl_db *db);

@@ -58,6 +58,18 @@ if (hdgl_exec(db, "SELECT name, age FROM users WHERE id = 1", row, NULL, &err) !
 hdgl_close(db);
 ```
 
+Prepared statements are the fast lane: parse once, bind, run many times.
+
+```c
+hdgl_stmt *st;
+hdgl_prepare(db, "SELECT name, age FROM users WHERE id = ?", &st, &err);
+for (int id = 1; id <= 1000; id++) {
+    hdgl_bind_int(st, 1, id);          /* also hdgl_bind_text / _double / _null; ?N for numbered */
+    hdgl_run(st, row, NULL, &err);
+}
+hdgl_finalize(st);
+```
+
 `hdgl_wrap(&store, &db)` puts SQL on a `zchg_store_t` you already opened; `hdgl_store(db)` hands back the raw store for `put/get/scan/signals`.
 
 ## How SQL maps onto the strand store
@@ -109,11 +121,20 @@ Behaviour follows SQLite where it is cheap to: column type affinity (`INTEGER` c
 | any other `a = b` join | hash join (build once, probe per row) |
 | anything else | scan of that table's row list / nested loop |
 
-Each row's JSON is decoded once and cached on the record; the store drops the cache when the row changes. Each `INSERT`/`UPDATE`/`DELETE` statement is written with one `write()` per strand (`zchg_store_batch_begin/end`).
+### The fast lane (hybrid)
+
+The raw store is fast; what costs time in a SQL engine is the work around it. v0.3 keeps SQL as the front door and moves each query onto the raw path wherever it can:
+
+- **Prepared statements** (`hdgl_prepare` / `hdgl_bind_*` / `hdgl_run`): SQL text is parsed once.
+- **Key lane:** a prepared `SELECT` whose `WHERE` pins a key keeps its resolved plan between runs; each run is bind → build key → one phi-index probe → emit. Plans rebuild automatically after `CREATE`/`DROP TABLE`.
+- **Decoded rows:** the first time a row is read, its JSON is decoded once into an array in schema column order and kept on the record; a resolved column is then one array index. The store drops it when the row changes.
+- **Scan filters:** `WHERE` terms of the form `column <op> constant` (or `?`) on the scanned table are checked straight against the decoded row before any other row work; only the rest of the `WHERE` goes through the expression evaluator.
+- **Per-table row lists:** a scan touches only its own table's records.
+- **Batched writes:** each `INSERT`/`UPDATE`/`DELETE` statement is written with one `write()` per strand (`zchg_store_batch_begin/end`).
 
 ### Not in v0.3
 
-Subqueries, `UNION`, views, triggers, secondary indexes, `UNIQUE`/`CHECK` constraints, composite primary keys, more than one `REFERENCES` column per table, `ROLLBACK` (frames are appended as they are written, so there is nothing to roll back to; `BEGIN`/`COMMIT` are accepted and `COMMIT` flushes), prepared statements, concurrent writers. Statements using these fail with a plain error rather than being ignored.
+Subqueries, `UNION`, views, triggers, secondary indexes, `UNIQUE`/`CHECK` constraints, composite primary keys, more than one `REFERENCES` column per table, `ROLLBACK` (frames are appended as they are written, so there is nothing to roll back to; `BEGIN`/`COMMIT` are accepted and `COMMIT` flushes), concurrent writers. Statements using these fail with a plain error rather than being ignored.
 
 ## Signing (v0.3: no OpenSSL)
 
@@ -142,7 +163,7 @@ make               # libhdglsql.a
 make shared        # libhdglsql.so
 make shell         # ./hdglsql
 make test          # store smoke test
-make test-sql      # SQL layer tests (59 checks)
+make test-sql      # SQL layer tests (77 checks)
 make resign        # ./hdgl_resign
 make bench         # raw store API throughput
 make bench-sql     # the same SQL through HDGL-SQL and SQLite (needs libsqlite3-dev)
@@ -154,17 +175,18 @@ make clean
 
 ## Performance (v0.3 SQL vs SQLite SQL)
 
-`make bench-sql`: the same SQL text through `hdgl_exec` and `sqlite3_exec` (both parse every statement; no prepared statements on either side). 100 k users + 300 k posts. SQLite 3.45.1 in WAL mode, `synchronous=NORMAL`, 64 MB cache; HDGL-SQL signs every frame and writes each statement's frames before returning. Median of 3 runs on a shared 4-vCPU Xeon @ 2.3 GHz VM (numbers move ±30 % run to run there).
+`make bench-sql`: the same SQL through HDGL-SQL and the SQLite C API, both as SQL text per call (`hdgl_exec` / `sqlite3_exec`) and as prepared statements on both sides (`hdgl_prepare` / `sqlite3_prepare_v2`). 100 k users + 300 k posts. SQLite 3.45.1 in WAL mode, `synchronous=NORMAL`, 64 MB cache; HDGL-SQL signs every frame and writes each statement's frames before returning. Median of 3 runs on a shared 4-vCPU Xeon @ 2.3 GHz VM (numbers move ±30 % run to run there). Scan and join are prepared on both sides.
 
 | Workload | SQLite 3.45.1 | HDGL-SQL v0.3 | |
 |----------|---------------|---------------|---|
-| INSERT, 100 rows per statement | 877 k rows/s | 445 k rows/s | SQLite 2.0× |
-| `SELECT name, age FROM users WHERE id = ?` | 331 k q/s | 443 k q/s | **HDGL 1.3×** |
-| `UPDATE users SET age = age + 1 WHERE id = ?` | 78 k q/s | 277 k q/s | **HDGL 3.6×** |
-| `COUNT/AVG ... WHERE age > 30 AND city = 'rome'` over 100 k rows | 4.4 ms | 27 ms | SQLite ~6× |
-| 300 k-row join on primary key + `GROUP BY` | 172 ms | 301 ms | SQLite 1.75× |
+| `SELECT name, age FROM users WHERE id = ?`, prepared | 638 k q/s | 1.45 M q/s | **HDGL 2.3×** |
+| same, SQL text each call | 249 k q/s | 483 k q/s | **HDGL 1.9×** |
+| `UPDATE users SET age = age + 1 WHERE id = ?`, prepared | 83 k q/s | 345 k q/s | **HDGL 4.2×** |
+| `COUNT/AVG ... WHERE age > ? AND city = ?` over 100 k rows | 5.7 ms | 8.8 ms | SQLite 1.5× |
+| 300 k-row join on primary key + `GROUP BY` | 228 ms | 254 ms | SQLite 1.1× |
+| INSERT, 100 rows per statement | 682 k rows/s | 449 k rows/s | SQLite 1.5× |
 
-Plainly: key lookups and key updates are faster than SQLite (one hash probe, append-only write); bulk inserts, full scans and big joins are slower (SQLite's bytecode engine and page layout beat a tree-walking evaluator over JSON rows). The raw C API numbers below are much higher because they skip SQL parsing and row decoding entirely.
+Plainly: anything that goes through a key (reads, updates, key joins) is faster than SQLite, because it is one hash probe plus an appended frame. Full scans and inserts are still somewhat slower: SQLite keeps rows packed in pages and runs compiled bytecode, while HDGL-SQL signs every inserted frame and scans by following one pointer per row. The raw C API (`zchg_store_get`, ~2.2 M/s on the same box) is the ceiling the SQL lane is working toward.
 
 ## SQLite Compatibility
 

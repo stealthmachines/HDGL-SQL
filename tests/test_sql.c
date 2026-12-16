@@ -114,6 +114,49 @@ int main(void) {
     q(db, "SELECT user, n FROM session ORDER BY n DESC", "u2|7;u1|5");
     q(db, "SELECT SUM(n) FROM session", "12");
 
+    /* prepared statements: fast key lane, scan filters, writes, plan rebuild after DROP/CREATE */
+    {
+        hdgl_stmt *st; char *err = NULL;
+        checks++;
+        if (hdgl_prepare(db, "SELECT name, age FROM users WHERE id = ?", &st, &err) != HDGL_OK || hdgl_bind_count(st) != 1) { printf("FAIL prepare: %s\n", err); fails++; }
+        else {
+            const char *want[] = { "alice2|32", "bob|28", "carol|45", "", "" };
+            for (int i = 1; i <= 5; i++) {
+                out[0] = '\0'; hdgl_bind_int(st, 1, i); hdgl_run(st, collect, NULL, NULL); checks++;
+                if (strcmp(out, want[i - 1])) { printf("FAIL prepared pk %d: got %s\n", i, out); fails++; }
+            }
+            out[0] = '\0'; hdgl_bind_text(st, 1, "2", -1); hdgl_run(st, collect, NULL, NULL); checks++;
+            if (strcmp(out, "bob|28")) { printf("FAIL prepared pk text bind: %s\n", out); fails++; }
+            hdgl_finalize(st);
+        }
+        hdgl_prepare(db, "SELECT name FROM users WHERE age >= ?1 AND age < ?2 AND name != ?3 ORDER BY id", &st, NULL);
+        hdgl_bind_int(st, 1, 28); hdgl_bind_int(st, 2, 46); hdgl_bind_text(st, 3, "carol", -1);
+        out[0] = '\0'; hdgl_run(st, collect, NULL, NULL); checks++;
+        if (strcmp(out, "alice2;bob")) { printf("FAIL prepared scan: %s\n", out); fails++; }
+        hdgl_bind_null(st, 1);
+        out[0] = '\0'; hdgl_run(st, collect, NULL, NULL); checks++;
+        if (strcmp(out, "")) { printf("FAIL prepared NULL bind: %s\n", out); fails++; }
+        hdgl_finalize(st);
+        hdgl_prepare(db, "INSERT INTO users (name, age) VALUES (?, ?)", &st, NULL);
+        hdgl_bind_text(st, 1, "gus", -1); hdgl_bind_int(st, 2, 9); hdgl_run(st, NULL, NULL, NULL);
+        hdgl_bind_text(st, 1, "hal", -1); hdgl_bind_double(st, 2, 10.0); hdgl_run(st, NULL, NULL, NULL);
+        hdgl_finalize(st);
+        q(db, "SELECT name, age FROM users WHERE age < 11 AND age > 0 ORDER BY age", "gus|9;hal|10");
+        q(db, "DELETE FROM users WHERE name IN ('gus', 'hal')", "");
+        q(db, "CREATE TABLE tmp (k TEXT PRIMARY KEY, v)", "");
+        q(db, "INSERT INTO tmp VALUES ('a', 1)", "");
+        hdgl_prepare(db, "SELECT v FROM tmp WHERE k = ?", &st, NULL);
+        hdgl_bind_text(st, 1, "a", -1);
+        out[0] = '\0'; hdgl_run(st, collect, NULL, NULL); checks++;
+        if (strcmp(out, "1")) { printf("FAIL prepared tmp: %s\n", out); fails++; }
+        q(db, "DROP TABLE tmp; CREATE TABLE tmp (z, k TEXT PRIMARY KEY, v); INSERT INTO tmp VALUES (0, 'a', 2)", "");
+        out[0] = '\0'; hdgl_run(st, collect, NULL, NULL); checks++;
+        if (strcmp(out, "2")) { printf("FAIL prepared after DROP/CREATE: %s\n", out); fails++; }
+        hdgl_finalize(st);
+        q(db, "DROP TABLE tmp", "");
+        qerr(db, "SELECT * FROM users WHERE id = ?", "hdgl_prepare");
+    }
+
     /* reopen: everything comes back from the signed strand files */
     hdgl_close(db);
     if (hdgl_open(dir, "test-secret", &db) != HDGL_OK) { printf("reopen failed\n"); return 1; }
