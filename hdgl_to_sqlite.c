@@ -22,7 +22,7 @@
  *   hdgl_store_dir — directory containing HDGL-SQL strand binary files
  *   sqlite_path    — output SQLite database (created if not present)
  *   table          — table name in sqlite_path (default: hdgl_records)
- *   secret         — HMAC signing secret used when the store was created
+ *   secret         — signing secret used when the store was created
  *                    (default: hdgl-migrate-secret)
  *   strand_count   — strand count the store was created with (default: 8).
  *                    Must match the original open_ex strand_count exactly.
@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
             "  hdgl_store_dir — directory with HDGL-SQL binary strand files\n"
             "  sqlite_path    — output SQLite database (created if absent)\n"
             "  table          — table name (default: " DEFAULT_TABLE ")\n"
-            "  secret         — HMAC secret used when store was created\n"
+            "  secret         — signing secret used when store was created\n"
             "                   (default: " DEFAULT_SECRET ")\n"
             "  strand_count   — strand count the store was opened with (default: 8)\n\n"
             "Example:\n"

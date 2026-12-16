@@ -56,7 +56,7 @@ static int _wbuf_flush(int strand_fd, _strand_wbuf_t *wb) {
     return ok;
 }
 
-static int _wbuf_append(int strand_fd, _strand_wbuf_t *wb,
+static int _wbuf_append(int strand_fd, _strand_wbuf_t *wb, int hold,
                          const void *hdr, size_t hdr_len,
                          const void *pay, size_t pay_len) {
     size_t need = hdr_len + pay_len;
@@ -80,7 +80,7 @@ static int _wbuf_append(int strand_fd, _strand_wbuf_t *wb,
     wb->len += pay_len;
     wb->count++;
 
-    if (wb->count >= WBUF_FLUSH_COUNT)
+    if (!hold && wb->count >= WBUF_FLUSH_COUNT)
         return _wbuf_flush(strand_fd, wb);
     return 0;
 }
@@ -221,8 +221,18 @@ uint32_t zchg_store_shard_of(const char *key, uint32_t shard_count) {
  *  Layout: [type_len:1][type:N][ref_len:1][ref:M][json payload:rest]
  */
 
+/* v0.3 flags live in the top bits of the type_len byte (type_len <= 31,
+ * so bits 5..7 were always zero in v0.1/v0.2 frames):
+ *   0x80  the logical key follows the ref: [key_len:2 LE][key bytes]
+ *   0x40  tombstone: the key was deleted (payload is empty)
+ * v0.2 frames carry neither flag and decode exactly as before. */
+#define _PF_KEY   0x80
+#define _PF_TOMB  0x40
+#define _PF_MASK  0x1F
+
 static uint8_t *_encode_payload(const char *record_type,
                                  const char *lattice_ref,
+                                 const char *key, int tomb,
                                  const char *json, size_t json_len,
                                  size_t *out_len)
 {
@@ -230,16 +240,23 @@ static uint8_t *_encode_payload(const char *record_type,
     if (type_len > ZCHG_STORE_TYPE_MAX) type_len = ZCHG_STORE_TYPE_MAX;
     size_t ref_len  = lattice_ref ? strlen(lattice_ref) : 0;
     if (ref_len > 16) ref_len = 16;
-    size_t total    = 1 + type_len + 1 + ref_len + json_len;
+    size_t key_len  = key ? strlen(key) : 0;
+    if (key_len > ZCHG_STORE_KEY_MAX) key_len = ZCHG_STORE_KEY_MAX;
+    size_t total    = 1 + type_len + 1 + ref_len + (key ? 2 + key_len : 0) + json_len;
 
-    uint8_t *buf = (uint8_t *)malloc(total);
+    uint8_t *buf = (uint8_t *)malloc(total ? total : 1);
     if (!buf) return NULL;
 
     uint8_t *p = buf;
-    *p++ = (uint8_t)type_len;
+    *p++ = (uint8_t)(type_len | (key ? _PF_KEY : 0) | (tomb ? _PF_TOMB : 0));
     if (type_len) { memcpy(p, record_type, type_len); p += type_len; }
     *p++ = (uint8_t)ref_len;
     if (ref_len)  { memcpy(p, lattice_ref, ref_len);  p += ref_len; }
+    if (key) {
+        *p++ = (uint8_t)(key_len & 0xFF);
+        *p++ = (uint8_t)(key_len >> 8);
+        if (key_len) { memcpy(p, key, key_len); p += key_len; }
+    }
     if (json_len) { memcpy(p, json, json_len); }
 
     *out_len = total;
@@ -249,43 +266,152 @@ static uint8_t *_encode_payload(const char *record_type,
 static int _decode_payload(const uint8_t *buf, size_t buf_len,
                             char *out_type,
                             char *out_ref,
+                            char **out_key, int *out_tomb,
                             char **out_json, size_t *out_json_len)
 {
     if (!buf || buf_len < 2) return -1;
     const uint8_t *p   = buf;
     const uint8_t *end = buf + buf_len;
 
-    uint8_t type_len = *p++;
+    uint8_t flags    = *p;
+    uint8_t type_len = (uint8_t)(*p++ & _PF_MASK);
     if (p + type_len >= end) return -1;
     memset(out_type, 0, ZCHG_STORE_TYPE_MAX + 1);
-    if (type_len) {
-        size_t copy = type_len <= ZCHG_STORE_TYPE_MAX ? type_len : ZCHG_STORE_TYPE_MAX;
-        memcpy(out_type, p, copy);
-    }
+    if (type_len) memcpy(out_type, p, type_len);
     p += type_len;
 
     uint8_t ref_len = *p++;
-    if (p + ref_len > end) return -1;
+    if (ref_len > 16 || p + ref_len > end) return -1;
     memset(out_ref, 0, ZCHG_STORE_REF_LEN);
-    if (ref_len) {
-        size_t copy = ref_len <= 16 ? ref_len : 16;
-        memcpy(out_ref, p, copy);
-    }
+    if (ref_len) memcpy(out_ref, p, ref_len);
     p += ref_len;
 
-    size_t json_len = (size_t)(end - p);
-    char *json = NULL;
-    if (json_len > 0) {
-        json = (char *)malloc(json_len + 1);
-        if (!json) return -1;
-        memcpy(json, p, json_len);
-        json[json_len] = '\0';
-    } else {
-        json = (char *)calloc(1, 1);
+    *out_key  = NULL;
+    *out_tomb = (flags & _PF_TOMB) ? 1 : 0;
+    if (flags & _PF_KEY) {
+        if (p + 2 > end) return -1;
+        size_t kl = (size_t)p[0] | ((size_t)p[1] << 8);
+        p += 2;
+        if (p + kl > end) return -1;
+        char *k = (char *)malloc(kl + 1);
+        if (!k) return -1;
+        memcpy(k, p, kl); k[kl] = '\0';
+        *out_key = k;
+        p += kl;
     }
+
+    size_t json_len = (size_t)(end - p);
+    char *json = (char *)malloc(json_len + 1);
+    if (!json) { free(*out_key); *out_key = NULL; return -1; }
+    if (json_len) memcpy(json, p, json_len);
+    json[json_len] = '\0';
     *out_json     = json;
     *out_json_len = json_len;
     return 0;
+}
+
+/* Per-type row lists (v0.3) */
+typedef struct {
+    char                  type[ZCHG_STORE_TYPE_MAX + 1];
+    zchg_store_record_t **recs;
+    size_t                n, cap;
+} _type_list_t;
+
+static _type_list_t *_type_list(zchg_store_t *store, const char *type, int create) {
+    _type_list_t *tl = (_type_list_t *)store->_types;
+    for (uint32_t i = 0; i < store->_ntypes; i++)
+        if (strncmp(tl[i].type, type, ZCHG_STORE_TYPE_MAX) == 0) return &tl[i];
+    if (!create) return NULL;
+    if (store->_ntypes == store->_types_cap) {
+        uint32_t nc = store->_types_cap ? store->_types_cap * 2 : 8;
+        _type_list_t *n = (_type_list_t *)realloc(store->_types, sizeof(_type_list_t) * nc);
+        if (!n) return NULL;
+        store->_types = n; store->_types_cap = nc; tl = n;
+    }
+    _type_list_t *t = &tl[store->_ntypes++];
+    memset(t, 0, sizeof *t);
+    memcpy(t->type, type, strnlen(type, ZCHG_STORE_TYPE_MAX));
+    return t;
+}
+
+static int _type_add(zchg_store_t *store, zchg_store_record_t *r) {
+    _type_list_t *t = _type_list(store, r->record_type, 1);
+    if (!t) return -1;
+    if (t->n == t->cap) {
+        size_t nc = t->cap ? t->cap * 2 : 64;
+        zchg_store_record_t **n = (zchg_store_record_t **)realloc(t->recs, sizeof(*n) * nc);
+        if (!n) return -1;
+        t->recs = n; t->cap = nc;
+    }
+    t->recs[t->n++] = r;
+    return 0;
+}
+
+static void _type_remove(zchg_store_t *store, zchg_store_record_t *r) {
+    _type_list_t *t = _type_list(store, r->record_type, 0);
+    if (!t) return;
+    for (size_t i = 0; i < t->n; i++)
+        if (t->recs[i] == r) { t->recs[i] = t->recs[--t->n]; return; }
+}
+
+size_t zchg_store_type_rows(zchg_store_t *store, const char *record_type,
+                            zchg_store_record_t ***out) {
+    if (out) *out = NULL;
+    if (!store || !record_type) return 0;
+    _type_list_t *t = _type_list(store, record_type, 0);
+    if (!t) return 0;
+    if (out) *out = t->recs;
+    return t->n;
+}
+
+/* Apply one decoded frame to the in-memory index (boot scan and put share
+ * this). Takes ownership of key and json. */
+static int _index_apply(zchg_store_t *store, uint32_t strand, uint64_t phi_addr,
+                        const char *type, const char *ref, char *key, int tomb,
+                        char *json, size_t json_len, uint64_t ts, double authority,
+                        int ema_on_existing)
+{
+    if (_index_maybe_rehash(store) != ZCHG_OK) { free(key); free(json); return ZCHG_ERR_INDEX_OOM; }
+    zchg_store_record_t **slot = _index_slot(store->index, store->index_cap, phi_addr);
+    if (!slot) { free(key); free(json); return ZCHG_ERR; }
+
+    zchg_store_record_t *r = *slot;
+    int was_new = (r == NULL);
+    char new_type[ZCHG_STORE_TYPE_MAX + 1] = {0};
+    if (type) memcpy(new_type, type, strnlen(type, ZCHG_STORE_TYPE_MAX));
+    if (r && strncmp(r->record_type, new_type, ZCHG_STORE_TYPE_MAX) != 0) _type_remove(store, r);
+    else if (r) was_new = -1;                     /* same type: already listed */
+    if (r == NULL) {
+        r = (zchg_store_record_t *)calloc(1, sizeof(zchg_store_record_t));
+        if (!r) { free(key); free(json); return ZCHG_ERR; }
+        r->phi_addr  = phi_addr;
+        r->strand_id = strand;
+        r->deleted   = 1;               /* counted live below */
+        *slot = r;
+        store->index_used++;
+    } else if (ema_on_existing) {
+        authority = ZCHG_STORE_EMA_ALPHA * 1.0
+                    + (1.0 - ZCHG_STORE_EMA_ALPHA) * r->authority_w;
+    }
+
+    if (r->deleted && !tomb) store->strands[strand].record_count++;
+    if (!r->deleted && tomb && store->strands[strand].record_count)
+        store->strands[strand].record_count--;
+    r->deleted = (uint8_t)(tomb ? 1 : 0);
+
+    free(r->payload);
+    if (r->_cols) { free(r->_cols); r->_cols = NULL; }
+    if (key) { free(r->key); r->key = key; }   /* a v0.2 frame keeps any key we had */
+    memset(r->record_type, 0, sizeof(r->record_type));
+    memset(r->lattice_ref, 0, sizeof(r->lattice_ref));
+    if (type) memcpy(r->record_type, type, strnlen(type, ZCHG_STORE_TYPE_MAX));
+    if (ref)  memcpy(r->lattice_ref, ref, strnlen(ref, 16));
+    r->authority_w = authority;
+    r->payload     = json;
+    r->payload_len = json_len;
+    r->last_ts     = ts;
+    if (was_new != -1 && _type_add(store, r) != 0) return ZCHG_ERR;
+    return ZCHG_OK;
 }
 
 /* ============================================================================
@@ -332,7 +458,7 @@ static void _boot_scan_strand(zchg_store_t *store, uint32_t strand_id, int fd) {
         nr = read(fd, payload_buf, hdr.payload_len);
         if (nr != (ssize_t)hdr.payload_len) { free(payload_buf); break; }
 
-        /* Verify HMAC */
+        /* Verify the frame signature */
         zchg_frame_t frame;
         memset(&frame, 0, sizeof(frame));
         frame.header      = hdr;
@@ -351,11 +477,13 @@ static void _boot_scan_strand(zchg_store_t *store, uint32_t strand_id, int fd) {
 
         char    rec_type[ZCHG_STORE_TYPE_MAX + 1];
         char    rec_ref[ZCHG_STORE_REF_LEN];
+        char   *rec_key      = NULL;
+        int     rec_tomb     = 0;
         char   *rec_json     = NULL;
         size_t  rec_json_len = 0;
 
         if (_decode_payload(payload_buf, hdr.payload_len,
-                            rec_type, rec_ref,
+                            rec_type, rec_ref, &rec_key, &rec_tomb,
                             &rec_json, &rec_json_len) != 0) {
             free(payload_buf);
             continue;
@@ -365,32 +493,8 @@ static void _boot_scan_strand(zchg_store_t *store, uint32_t strand_id, int fd) {
         uint64_t phi_addr  = _ADDR_JOIN(hdr.authority_ep, hdr.source_ip);
         double   authority = _FP_TO_W(hdr.reserved);
 
-        /* Rehash if needed before inserting */
-        if (_index_maybe_rehash(store) != ZCHG_OK) { free(rec_json); continue; }
-
-        zchg_store_record_t **slot =
-            _index_slot(store->index, store->index_cap, phi_addr);
-        if (!slot) { free(rec_json); continue; }
-
-        if (*slot == NULL) {
-            *slot = (zchg_store_record_t *)calloc(1, sizeof(zchg_store_record_t));
-            if (!*slot) { free(rec_json); continue; }
-            (*slot)->phi_addr  = phi_addr;
-            (*slot)->strand_id = strand_id;
-            store->strands[strand_id].record_count++;
-            store->index_used++;
-        } else {
-            if ((*slot)->payload) free((*slot)->payload);
-            authority = ZCHG_STORE_EMA_ALPHA * 1.0
-                        + (1.0 - ZCHG_STORE_EMA_ALPHA) * (*slot)->authority_w;
-        }
-
-        memcpy((*slot)->record_type, rec_type, ZCHG_STORE_TYPE_MAX + 1);
-        memcpy((*slot)->lattice_ref, rec_ref,  ZCHG_STORE_REF_LEN);
-        (*slot)->authority_w = authority;
-        (*slot)->payload     = rec_json;
-        (*slot)->payload_len = rec_json_len;
-        (*slot)->last_ts     = hdr.timestamp;
+        _index_apply(store, strand_id, phi_addr, rec_type, rec_ref, rec_key, rec_tomb,
+                     rec_json, rec_json_len, hdr.timestamp, authority, 1);
     }
 
     store->strands[strand_id].frame_count += frame_count;
@@ -499,7 +603,8 @@ int zchg_store_open_ex(zchg_store_t *store,
         _boot_scan_strand(store, s, store->strand_fd[s]);
     }
 
-    /* Boot summary */
+    /* Boot summary (set HDGL_QUIET=1 to silence) */
+    if (getenv("HDGL_QUIET")) return 0;
     fprintf(stderr, "[HDGL-sql] Lattice store: %s  strands=%u  index_cap=%u",
             store_dir, strand_count, store->index_cap);
     if (shard_count > 1)
@@ -562,7 +667,9 @@ void zchg_store_close(zchg_store_t *store) {
     if (store->index) {
         for (uint32_t i = 0; i < store->index_cap; i++) {
             if (store->index[i]) {
-                if (store->index[i]->payload) free(store->index[i]->payload);
+                free(store->index[i]->payload);
+                free(store->index[i]->key);
+                free(store->index[i]->_cols);
                 free(store->index[i]);
                 store->index[i] = NULL;
             }
@@ -571,6 +678,12 @@ void zchg_store_close(zchg_store_t *store) {
         store->index = NULL;
     }
 
+    if (store->_types) {
+        _type_list_t *tl = (_type_list_t *)store->_types;
+        for (uint32_t i = 0; i < store->_ntypes; i++) free(tl[i].recs);
+        free(store->_types);
+        store->_types = NULL; store->_ntypes = store->_types_cap = 0;
+    }
     free(store->strand_fd); store->strand_fd = NULL;
     free(store->strands);   store->strands   = NULL;
     free(store->_wbuf);     store->_wbuf     = NULL;
@@ -597,14 +710,12 @@ int zchg_store_flush(zchg_store_t *store) {
  * zchg_store_put
  * ============================================================================ */
 
-int zchg_store_put(zchg_store_t *store,
-                   const char   *key,
-                   const char   *record_type,
-                   const char   *lattice_ref,
-                   const char   *payload,
-                   size_t        payload_len)
+static int _put_frame(zchg_store_t *store, const char *key, const char *record_type,
+                      const char *lattice_ref, int tomb,
+                      const char *payload, size_t payload_len)
 {
-    if (!store || !key || !payload) return ZCHG_ERR;
+    if (!store || !key) return ZCHG_ERR;
+    if (!payload) { payload = ""; payload_len = 0; }
 
     /* Shard check */
     if (store->shard_count > 1) {
@@ -620,15 +731,17 @@ int zchg_store_put(zchg_store_t *store,
     /* EMA continuation from existing record */
     zchg_store_record_t *existing =
         _index_find(store->index, store->index_cap, phi_addr);
+    if (tomb && (!existing || existing->deleted)) return ZCHG_ERR_NOT_FOUND;
     double prev_w = existing ? existing->authority_w : 0.0;
     double new_w  = prev_w < 0.001
                     ? 1.0
                     : ZCHG_STORE_EMA_ALPHA * 1.0
                       + (1.0 - ZCHG_STORE_EMA_ALPHA) * prev_w;
+    if (tomb) { record_type = existing->record_type; lattice_ref = existing->lattice_ref; }
 
     /* Encode payload */
     size_t   enc_len = 0;
-    uint8_t *enc = _encode_payload(record_type, lattice_ref,
+    uint8_t *enc = _encode_payload(record_type, lattice_ref, key, tomb,
                                     payload, payload_len, &enc_len);
     if (!enc) return ZCHG_ERR;
 
@@ -649,44 +762,24 @@ int zchg_store_put(zchg_store_t *store,
     if (store->cluster_secret && store->secret_len > 0)
         zchg_hmac_sign_frame(&frame, store->cluster_secret, store->secret_len);
 
-    int rc = _wbuf_append(fd, wbuf,
+    int rc = _wbuf_append(fd, wbuf, store->batch > 0,
                            &frame.header, sizeof(frame.header),
                            enc, enc_len);
     free(enc);
     if (rc != 0) return ZCHG_ERR;
 
-    /* Grow index if needed */
-    if (_index_maybe_rehash(store) != ZCHG_OK) return ZCHG_ERR_INDEX_OOM;
+    char *kcopy = strdup(key);
+    char *jcopy = (char *)malloc(payload_len + 1);
+    if (!kcopy || !jcopy) { free(kcopy); free(jcopy); return ZCHG_ERR; }
+    if (payload_len) memcpy(jcopy, payload, payload_len);
+    jcopy[payload_len] = '\0';
 
-    /* Upsert in-memory index */
-    zchg_store_record_t **slot =
-        _index_slot(store->index, store->index_cap, phi_addr);
-    if (!slot) return ZCHG_ERR;
-
-    if (*slot == NULL) {
-        *slot = (zchg_store_record_t *)calloc(1, sizeof(zchg_store_record_t));
-        if (!*slot) return ZCHG_ERR;
-        (*slot)->phi_addr  = phi_addr;
-        (*slot)->strand_id = strand;
-        store->strands[strand].record_count++;
-        store->index_used++;
-    } else {
-        if ((*slot)->payload) free((*slot)->payload);
-    }
-
-    memset((*slot)->record_type, 0, sizeof((*slot)->record_type));
-    memset((*slot)->lattice_ref, 0, sizeof((*slot)->lattice_ref));
-    if (record_type) strncpy((*slot)->record_type, record_type, ZCHG_STORE_TYPE_MAX);
-    if (lattice_ref) strncpy((*slot)->lattice_ref, lattice_ref, 16);
-
-    (*slot)->authority_w = new_w;
-    (*slot)->payload     = (char *)malloc(payload_len + 1);
-    if ((*slot)->payload) {
-        memcpy((*slot)->payload, payload, payload_len);
-        (*slot)->payload[payload_len] = '\0';
-    }
-    (*slot)->payload_len = payload_len;
-    (*slot)->last_ts     = frame.header.timestamp;
+    char tbuf[ZCHG_STORE_TYPE_MAX + 1] = {0}, rbuf[ZCHG_STORE_REF_LEN] = {0};
+    if (record_type) memcpy(tbuf, record_type, strnlen(record_type, ZCHG_STORE_TYPE_MAX));
+    if (lattice_ref) memcpy(rbuf, lattice_ref, strnlen(lattice_ref, 16));
+    rc = _index_apply(store, strand, phi_addr, tbuf, rbuf, kcopy, tomb,
+                      jcopy, payload_len, frame.header.timestamp, new_w, 0);
+    if (rc != ZCHG_OK) return rc;
 
     zchg_strand_signal_t *sig = &store->strands[strand];
     sig->authority_w = ZCHG_STORE_EMA_ALPHA * 1.0
@@ -694,6 +787,21 @@ int zchg_store_put(zchg_store_t *store,
     sig->frame_count++;
     store->total_puts++;
     return ZCHG_OK;
+}
+
+int zchg_store_put(zchg_store_t *store,
+                   const char   *key,
+                   const char   *record_type,
+                   const char   *lattice_ref,
+                   const char   *payload,
+                   size_t        payload_len)
+{
+    if (!payload) return ZCHG_ERR;
+    return _put_frame(store, key, record_type, lattice_ref, 0, payload, payload_len);
+}
+
+int zchg_store_delete(zchg_store_t *store, const char *key) {
+    return _put_frame(store, key, NULL, NULL, 1, "", 0);
 }
 
 /* ============================================================================
@@ -704,13 +812,15 @@ zchg_store_record_t* zchg_store_get(zchg_store_t *store, const char *key) {
     if (!store || !key) return NULL;
     uint64_t phi_addr = zchg_compute_phi_tau(key, strlen(key));
     store->total_gets++;
-    return _index_find(store->index, store->index_cap, phi_addr);
+    zchg_store_record_t *r = _index_find(store->index, store->index_cap, phi_addr);
+    return (r && !r->deleted) ? r : NULL;
 }
 
 zchg_store_record_t* zchg_store_get_by_addr(zchg_store_t *store, uint64_t phi_addr) {
     if (!store) return NULL;
     store->total_gets++;
-    return _index_find(store->index, store->index_cap, phi_addr);
+    zchg_store_record_t *r = _index_find(store->index, store->index_cap, phi_addr);
+    return (r && !r->deleted) ? r : NULL;
 }
 
 /* ============================================================================
@@ -732,7 +842,7 @@ int zchg_store_scan(zchg_store_t *store,
 {
     if (!store || !cb) return -1;
     for (uint32_t i = 0; i < store->index_cap; i++) {
-        if (store->index[i]) cb(store->index[i], user);
+        if (store->index[i] && !store->index[i]->deleted) cb(store->index[i], user);
     }
     return 0;
 }
@@ -743,13 +853,10 @@ int zchg_store_scan_type(zchg_store_t *store,
                           void *user)
 {
     if (!store || !cb || !record_type) return -1;
-    for (uint32_t i = 0; i < store->index_cap; i++) {
-        if (store->index[i] &&
-            strncmp(store->index[i]->record_type, record_type,
-                    ZCHG_STORE_TYPE_MAX) == 0) {
-            cb(store->index[i], user);
-        }
-    }
+    zchg_store_record_t **rows;
+    size_t n = zchg_store_type_rows(store, record_type, &rows);
+    for (size_t i = 0; i < n; i++)
+        if (!rows[i]->deleted) cb(rows[i], user);
     return 0;
 }
 
@@ -763,7 +870,7 @@ int zchg_store_scan_ref(zchg_store_t *store,
     snprintf(ref_hex, sizeof(ref_hex), "%016llx",
              (unsigned long long)parent_phi_addr);
     for (uint32_t i = 0; i < store->index_cap; i++) {
-        if (store->index[i] &&
+        if (store->index[i] && !store->index[i]->deleted &&
             strncmp(store->index[i]->lattice_ref, ref_hex, 16) == 0) {
             cb(store->index[i], user);
         }
@@ -794,3 +901,59 @@ int zchg_store_strand_signals_n(zchg_store_t        *store,
     return 0;
 }
 
+
+/* ============================================================================
+ * zchg_store_frames — on-disk history walk (v0.3)
+ * ============================================================================ */
+
+int zchg_store_frames(zchg_store_t *store, uint64_t phi_filter, const char *type_filter,
+                      void (*cb)(zchg_store_record_t *, void *), void *user)
+{
+    if (!store || !cb) return -1;
+    zchg_store_flush(store);
+    uint32_t s0 = 0, s1 = store->strand_count;
+    if (phi_filter) { s0 = _strand_of(phi_filter, store->strand_count); s1 = s0 + 1; }
+    for (uint32_t s = s0; s < s1; s++) {
+        int fd = store->strand_fd[s];
+        off_t off = 0;
+        zchg_frame_header_t hdr;
+        for (;;) {
+            if (pread(fd, &hdr, sizeof hdr, off) != (ssize_t)sizeof hdr) break;
+            off += (off_t)sizeof hdr;
+            if (hdr.payload_len > zchg_FRAME_MAX_PAYLOAD) break;
+            if (hdr.version != zchg_FRAME_VERSION || hdr.type != ZCHG_FRAME_STORE ||
+                hdr.payload_len == 0) { off += hdr.payload_len; continue; }
+            uint64_t phi = _ADDR_JOIN(hdr.authority_ep, hdr.source_ip);
+            if (phi_filter && phi != phi_filter) { off += hdr.payload_len; continue; }
+            uint8_t *buf = (uint8_t *)malloc(hdr.payload_len);
+            if (!buf) return -1;
+            if (pread(fd, buf, hdr.payload_len, off) != (ssize_t)hdr.payload_len) { free(buf); break; }
+            off += hdr.payload_len;
+            if (store->cluster_secret && store->secret_len > 0) {
+                zchg_frame_t f; memset(&f, 0, sizeof f);
+                f.header = hdr; f.payload = buf; f.payload_len = hdr.payload_len;
+                if (zchg_hmac_verify_frame(&f, store->cluster_secret, store->secret_len) != 0) { free(buf); continue; }
+            }
+            zchg_store_record_t r; memset(&r, 0, sizeof r);
+            int tomb = 0;
+            if (_decode_payload(buf, hdr.payload_len, r.record_type, r.lattice_ref,
+                                &r.key, &tomb, &r.payload, &r.payload_len) != 0) { free(buf); continue; }
+            free(buf);
+            if (!type_filter || strncmp(r.record_type, type_filter, ZCHG_STORE_TYPE_MAX) == 0) {
+                r.phi_addr = phi; r.strand_id = s; r.deleted = (uint8_t)tomb;
+                r.authority_w = _FP_TO_W(hdr.reserved); r.last_ts = hdr.timestamp;
+                cb(&r, user);
+            }
+            free(r.key); free(r.payload);
+        }
+    }
+    return 0;
+}
+
+void zchg_store_batch_begin(zchg_store_t *store) { if (store) store->batch++; }
+
+int zchg_store_batch_end(zchg_store_t *store) {
+    if (!store || store->batch == 0) return -1;
+    if (--store->batch == 0) return zchg_store_flush(store);
+    return 0;
+}

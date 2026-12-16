@@ -1,5 +1,13 @@
 /*
- * zchg_store.h  —  HDGL-sql v0.2: Strand-Native Persistent Store
+ * zchg_store.h  —  HDGL-sql v0.3: Strand-Native Persistent Store
+ *
+ * v0.3 additions
+ * ──────────────
+ * • No OpenSSL: frames are signed with the HDGL phi-mix (hdgl_phimix.h).
+ * • Each frame carries its logical key, so records know their own key.
+ * • Delete: a tombstone frame (history is kept on disk).
+ * • zchg_store_frames(): walk every frame on disk (record history).
+ * • A SQL-style layer on top: see hdgl_sql.h.
  *
  * v0.2 scaling additions
  * ──────────────────────
@@ -31,7 +39,7 @@
  * Architecture (unchanged from v0.1)
  * ────────────────────────────────────
  * • Append-only binary strand files, one per strand.
- * • Every record is a zchg_frame_t (HMAC-SHA256 signed).
+ * • Every record is a zchg_frame_t (phi-mix signed since v0.3).
  * • Addressing is phi-tau geometric; strand = phi_addr & (strand_count-1).
  * • authority_w is an analog EMA signal stored as 24.8 fixed-point.
  * • Boot-scan rebuilds the in-memory index from on-disk frames.
@@ -85,11 +93,15 @@ extern "C" {
 /* lattice_ref is a 16-char hex phi_addr + null */
 #define ZCHG_STORE_REF_LEN              17
 
+/* Longest logical key stored in a frame (v0.3) */
+#define ZCHG_STORE_KEY_MAX              1024
+
 /* Return codes */
 #define ZCHG_OK                 0
 #define ZCHG_ERR                (-1)
 #define ZCHG_ERR_WRONG_SHARD    (-2)    /* key belongs to a different shard */
 #define ZCHG_ERR_INDEX_OOM      (-3)    /* index rehash failed (OOM) */
+#define ZCHG_ERR_NOT_FOUND      (-4)    /* delete of a key that is not live */
 
 /* ============================================================================
  * Record (in-memory representation of the latest frame for a phi_addr)
@@ -105,6 +117,9 @@ typedef struct zchg_store_record {
     size_t      payload_len;
     uint64_t    last_ts;                         /* Milliseconds since epoch */
     struct zchg_store_record *_next;             /* Reserved (open-addressing) */
+    char       *key;                             /* v0.3: logical key (NULL for v0.2 frames) */
+    uint8_t     deleted;                         /* v0.3: 1 = tombstoned (hidden from get/scan) */
+    void       *_cols;                           /* v0.3: decoded-column cache owned by hdgl_sql (freed by the store when the payload changes) */
 } zchg_store_record_t;
 
 /* ============================================================================
@@ -149,6 +164,11 @@ typedef struct {
 
     /* Internal write-coalescing buffers (opaque to callers) */
     void                   *_wbuf;          /* _strand_wbuf_t[], strand_count */
+    uint32_t                batch;          /* v0.3: >0 = hold frames until zchg_store_batch_end */
+
+    /* v0.3: one row list per record_type, so a type scan touches only its rows */
+    void                   *_types;         /* _type_list_t[], _ntypes entries */
+    uint32_t                _ntypes, _types_cap;
 } zchg_store_t;
 
 /* ============================================================================
@@ -208,6 +228,38 @@ int  zchg_store_put(zchg_store_t *store,
                     const char   *lattice_ref,
                     const char   *payload,
                     size_t        payload_len);
+
+/*
+ * zchg_store_batch_begin / _end — hold frames in the per-strand buffers and
+ * write each strand once at _end (v0.3; the SQL layer wraps each statement).
+ * Nestable. Frames still go out early if a buffer passes 256 KiB.
+ */
+void zchg_store_batch_begin(zchg_store_t *store);
+int  zchg_store_batch_end(zchg_store_t *store);
+
+/*
+ * zchg_store_type_rows — read-only view of every record of one record_type
+ * (v0.3). Includes tombstoned rows: skip rec->deleted. Valid until the next
+ * put/delete. Returns the count; *out is NULL when the type has no rows.
+ */
+size_t zchg_store_type_rows(zchg_store_t *store, const char *record_type,
+                            zchg_store_record_t ***out);
+
+/*
+ * zchg_store_delete — append a tombstone for key (v0.3). The record leaves
+ * get/scan; older frames stay on disk as history.
+ * Returns ZCHG_OK, ZCHG_ERR_NOT_FOUND, ZCHG_ERR_WRONG_SHARD or ZCHG_ERR.
+ */
+int  zchg_store_delete(zchg_store_t *store, const char *key);
+
+/*
+ * zchg_store_frames — walk every signed frame on disk, oldest first per
+ * strand (v0.3). Flushes first. phi_addr != 0 limits to one key's history;
+ * record_type != NULL limits to one type. The record passed to cb is
+ * temporary (copy what you keep); rec->deleted marks a tombstone frame.
+ */
+int  zchg_store_frames(zchg_store_t *store, uint64_t phi_addr, const char *record_type,
+                       void (*cb)(zchg_store_record_t *rec, void *user), void *user);
 
 /*
  * zchg_store_get — O(1) lookup of latest record by logical key.

@@ -165,7 +165,7 @@ int main(int argc, char **argv) {
 
     printf("\nNotes:\n");
     printf("  All numbers are direct C API calls — zero network/HTTP overhead.\n");
-    printf("  PUT bounded by HMAC-SHA256 per frame + disk append (O_WRONLY|O_APPEND).\n");
+    printf("  PUT bounded by phi-mix signature per frame + disk append (O_WRONLY|O_APPEND).\n");
     printf("  GET bounded by in-memory open-address Fibonacci hash lookup only.\n");
     printf("  SCAN bounded by index capacity (%u slots, %u used, grows on demand).\n",
            final_index_cap, final_index_used);

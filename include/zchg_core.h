@@ -53,7 +53,7 @@ typedef struct {
     uint32_t    source_ip;         /* Source IP (network byte order) */
     uint32_t    payload_len;       /* Payload length in bytes */
     uint64_t    timestamp;         /* Milliseconds since epoch */
-    uint8_t     hmac[32];          /* HMAC-SHA256 (20 bytes reserved in header) */
+    uint8_t     hmac[32];          /* frame signature: 20-byte phi-mix (v0.3; HMAC-SHA256 before) */
 } __attribute__((packed)) zchg_frame_header_t;
 
 /* Frame (header + payload) */
@@ -211,7 +211,7 @@ typedef struct {
     int         listen_fd;          /* Server listening socket */
     uint32_t    local_ip;
     uint16_t    port;
-    char       *cluster_secret;     /* For HMAC signing */
+    char       *cluster_secret;     /* frame signing secret */
     size_t      secret_len;
 
     /* Connection management */

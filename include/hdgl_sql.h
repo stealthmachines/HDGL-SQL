@@ -1,0 +1,95 @@
+/*
+ * hdgl_sql.h  —  HDGL-SQL v0.3: a SQLite-style front end on the strand store
+ *
+ * What it is
+ * ──────────
+ * A small SQL dialect, parsed and run in plain C on top of zchg_store.
+ * It maps SQL words onto what the store already had in v0.2:
+ *
+ *   SQL                      store (v0.2 equivalent)
+ *   ───────────────────────  ─────────────────────────────────────────────
+ *   table                    record_type
+ *   row                      one record (latest frame for a key)
+ *   PRIMARY KEY lookup       phi-tau address of "table/<pk>" -> O(1) get
+ *   columns                  fields of the record's JSON payload
+ *   REFERENCES (one per      lattice_ref = phi address of the parent row,
+ *   table, the "parent")     so scan_ref / ancestry still work
+ *   SELECT * FROM t          scan_type(t)
+ *   DELETE                   tombstone frame (history stays on disk)
+ *
+ * Extra columns every row has:  rowid  _key  _phi  _parent  _strand
+ *                               _authority  _ts  _type  (_deleted in HISTORY)
+ *
+ * Supported statements
+ * ────────────────────
+ *   CREATE TABLE [IF NOT EXISTS] t (col [type] [PRIMARY KEY] [REFERENCES u], ...)
+ *   DROP TABLE [IF EXISTS] t
+ *   INSERT [OR REPLACE] INTO t [(cols)] VALUES (...), (...)
+ *   SELECT [DISTINCT] cols FROM t [AS a] [HISTORY]
+ *          [[LEFT] JOIN u [AS b] ON expr]...
+ *          [WHERE expr] [GROUP BY expr,...] [HAVING expr]
+ *          [ORDER BY expr [ASC|DESC],...] [LIMIT n [OFFSET m]]
+ *   UPDATE t SET col = expr, ... [WHERE expr]
+ *   DELETE FROM t [WHERE expr]
+ *   BEGIN / COMMIT  (accepted; writes are appended as they happen)
+ *
+ * Expressions: literals, columns, + - * / % ||, = == != <> < <= > >=,
+ *   AND OR NOT, IS [NOT] NULL, [NOT] LIKE, [NOT] IN (...), [NOT] BETWEEN,
+ *   functions LOWER UPPER LENGTH ABS COALESCE IFNULL SUBSTR TYPEOF PHI,
+ *   aggregates COUNT(*) COUNT SUM AVG MIN MAX TOTAL.
+ *
+ * Fast paths (planner)
+ * ────────────────────
+ *   WHERE pk = <const>  or  _phi = <const>        -> one index probe
+ *   JOIN u ON u.pk = <expr of earlier tables>     -> one probe per row
+ *   JOIN u ON u._phi = t._parent                  -> one probe per row
+ *   any other  a = b  join                        -> hash join
+ *   everything else                               -> nested loop
+ *
+ * Single-threaded, like the store underneath.
+ */
+#ifndef HDGL_SQL_H
+#define HDGL_SQL_H
+
+#include "zchg_store.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct hdgl_db hdgl_db;
+
+/* Same shape as sqlite3_exec's callback. vals[i] is NULL for SQL NULL.
+ * Return non-zero to stop the statement early. */
+typedef int (*hdgl_callback)(void *user, int ncol, char **vals, char **names);
+
+#define HDGL_OK      0
+#define HDGL_ERROR   1
+#define HDGL_ABORT   4
+
+/* Open (or create) a store directory. secret may be NULL/"" for unsigned frames. */
+int  hdgl_open(const char *dir, const char *secret, hdgl_db **out);
+int  hdgl_open_ex(const char *dir, const char *secret, uint32_t strand_count, hdgl_db **out);
+
+/* Use a store you already opened; hdgl_close() will not close it. */
+int  hdgl_wrap(zchg_store_t *store, hdgl_db **out);
+
+void hdgl_close(hdgl_db *db);
+
+/* Run one or more ';'-separated statements. On error *errmsg (if given) is
+ * set to a heap string; free it with hdgl_free(). */
+int  hdgl_exec(hdgl_db *db, const char *sql, hdgl_callback cb, void *user, char **errmsg);
+
+void hdgl_free(void *p);
+
+/* Rows written by the last INSERT/UPDATE/DELETE. */
+int  hdgl_changes(hdgl_db *db);
+
+/* The store underneath, for the raw API (put/get/scan/signals). */
+zchg_store_t *hdgl_store(hdgl_db *db);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HDGL_SQL_H */

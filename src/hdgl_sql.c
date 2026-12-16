@@ -1,0 +1,2451 @@
+/*
+ * hdgl_sql.c  —  HDGL-SQL v0.3: SQLite-style front end on the strand store
+ *
+ * Plain C, no third-party code. Tokenizer -> recursive-descent parser ->
+ * small planner (index probes, hash joins) -> row loop over the store's
+ * in-memory phi index. See include/hdgl_sql.h for the dialect.
+ */
+#define _POSIX_C_SOURCE 200809L
+
+#include "hdgl_sql.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+/* ============================================================================
+ * Arena (per statement / per row scratch memory)
+ * ============================================================================ */
+
+typedef struct ablk { struct ablk *next; size_t used, cap; char data[]; } ablk;
+typedef struct { ablk *head; } arena;
+
+static void *ar_alloc(arena *a, size_t n) {
+    n = (n + 15) & ~(size_t)15;
+    if (!a->head || a->head->used + n > a->head->cap) {
+        size_t cap = n > 65536 ? n : 65536;
+        ablk *b = (ablk *)malloc(sizeof(ablk) + cap);
+        if (!b) { fprintf(stderr, "[HDGL-sql] out of memory\n"); abort(); }
+        b->next = a->head; b->used = 0; b->cap = cap; a->head = b;
+    }
+    void *p = a->head->data + a->head->used;
+    a->head->used += n;
+    return p;
+}
+static void ar_reset(arena *a) {
+    while (a->head && a->head->next) { ablk *n = a->head->next; free(a->head); a->head = n; }
+    if (a->head) a->head->used = 0;
+}
+static void ar_free(arena *a) {
+    while (a->head) { ablk *n = a->head->next; free(a->head); a->head = n; }
+}
+static char *ar_strndup(arena *a, const char *s, size_t n) {
+    char *p = (char *)ar_alloc(a, n + 1);
+    memcpy(p, s, n); p[n] = '\0';
+    return p;
+}
+static void *ar_zalloc(arena *a, size_t n) { void *p = ar_alloc(a, n); memset(p, 0, n); return p; }
+
+/* growable string */
+typedef struct { char *s; size_t n, cap; } sbuf;
+static void sb_putn(sbuf *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) {
+        size_t c = b->cap ? b->cap * 2 : 128;
+        while (c < b->n + n + 1) c *= 2;
+        char *p = (char *)realloc(b->s, c);
+        if (!p) { fprintf(stderr, "[HDGL-sql] out of memory\n"); abort(); }
+        b->s = p; b->cap = c;
+    }
+    memcpy(b->s + b->n, s, n); b->n += n; b->s[b->n] = '\0';
+}
+static void sb_puts(sbuf *b, const char *s) { sb_putn(b, s, strlen(s)); }
+static void sb_printf(sbuf *b, const char *fmt, ...) {
+    char tmp[512]; va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof tmp, fmt, ap); va_end(ap);
+    if (n < 0) return;
+    if ((size_t)n < sizeof tmp) { sb_putn(b, tmp, (size_t)n); return; }
+    char *big = (char *)malloc((size_t)n + 1);
+    if (!big) return;
+    va_start(ap, fmt); vsnprintf(big, (size_t)n + 1, fmt, ap); va_end(ap);
+    sb_putn(b, big, (size_t)n); free(big);
+}
+
+static char *xstrdup(const char *s) { size_t n = strlen(s); char *p = (char *)malloc(n + 1); if (p) memcpy(p, s, n + 1); return p; }
+
+/* ============================================================================
+ * Values
+ * ============================================================================ */
+
+enum { T_NULL, T_INT, T_REAL, T_TEXT };
+typedef struct { int t; union { long long i; double r; size_t n; }; const char *s; } val;
+
+static val v_null(void) { val v; memset(&v, 0, sizeof v); return v; }
+static val v_int(long long i) { val v = v_null(); v.t = T_INT; v.i = i; return v; }
+static val v_real(double r) { val v = v_null(); v.t = T_REAL; v.r = r; return v; }
+static val v_text(const char *s, size_t n) { val v = v_null(); v.t = T_TEXT; v.s = s; v.n = n; return v; }
+
+/* Does the whole text read as a number? 1 = int, 2 = real, 0 = no */
+static int text_num(const char *s, size_t n, long long *oi, double *od) {
+    char buf[64];
+    while (n && isspace((unsigned char)*s)) { s++; n--; }
+    while (n && isspace((unsigned char)s[n - 1])) n--;
+    if (n == 0 || n >= sizeof buf) return 0;
+    memcpy(buf, s, n); buf[n] = '\0';
+    char *e;
+    int isint = 1;
+    for (size_t k = 0; k < n; k++)
+        if (!(isdigit((unsigned char)buf[k]) || (k == 0 && (buf[k] == '-' || buf[k] == '+')))) isint = 0;
+    if (isint) {
+        long long i = strtoll(buf, &e, 10);
+        if (*e == '\0' && e != buf) { *oi = i; *od = (double)i; return 1; }
+    }
+    double d = strtod(buf, &e);
+    if (*e == '\0' && e != buf && isfinite(d)) { *od = d; *oi = (long long)d; return 2; }
+    return 0;
+}
+
+static double v_num(val v) {
+    long long i; double d;
+    switch (v.t) {
+    case T_INT: return (double)v.i;
+    case T_REAL: return v.r;
+    case T_TEXT: if (text_num(v.s, v.n, &i, &d)) return d; return 0.0;
+    default: return 0.0;
+    }
+}
+static int v_isnum(val v) { return v.t == T_INT || v.t == T_REAL; }
+static int v_truthy(val v) {
+    if (v.t == T_NULL) return 0;
+    if (v.t == T_INT) return v.i != 0;
+    return v_num(v) != 0.0;
+}
+
+static void fmt_real(char *out, size_t cap, double r) {
+    if (isnan(r)) { snprintf(out, cap, "NaN"); return; }
+    if (isinf(r)) { snprintf(out, cap, r > 0 ? "Inf" : "-Inf"); return; }
+    snprintf(out, cap, "%.15g", r);
+    if (!strpbrk(out, ".eE")) { size_t l = strlen(out); if (l + 2 < cap) { out[l] = '.'; out[l + 1] = '0'; out[l + 2] = '\0'; } }
+}
+
+/* text form in arena; NULL stays NULL */
+static const char *v_str(arena *a, val v, size_t *len) {
+    char tmp[64];
+    switch (v.t) {
+    case T_NULL: if (len) *len = 0; return NULL;
+    case T_INT: snprintf(tmp, sizeof tmp, "%lld", v.i); break;
+    case T_REAL: fmt_real(tmp, sizeof tmp, v.r); break;
+    default:
+        if (len) *len = v.n;
+        if (!v.s) return "";
+        if (v.s[v.n] != '\0') return ar_strndup(a, v.s, v.n);   /* a slice (SUBSTR): terminate it */
+        return v.s;
+    }
+    size_t l = strlen(tmp);
+    if (len) *len = l;
+    return ar_strndup(a, tmp, l);
+}
+
+/* order: NULL < numbers < text ; strict (ORDER BY, MIN/MAX) */
+static int v_cmp(val a, val b) {
+    int ca = a.t == T_NULL ? 0 : v_isnum(a) ? 1 : 2;
+    int cb = b.t == T_NULL ? 0 : v_isnum(b) ? 1 : 2;
+    if (ca != cb) return ca < cb ? -1 : 1;
+    if (ca == 0) return 0;
+    if (ca == 1) {
+        if (a.t == T_INT && b.t == T_INT) return a.i < b.i ? -1 : a.i > b.i;
+        double x = v_num(a), y = v_num(b);
+        return x < y ? -1 : x > y;
+    }
+    size_t m = a.n < b.n ? a.n : b.n;
+    int c = memcmp(a.s, b.s, m);
+    if (c) return c < 0 ? -1 : 1;
+    return a.n < b.n ? -1 : a.n > b.n;
+}
+/* comparison operators: a number meets numeric-looking text as a number */
+static int v_cmp_aff(val a, val b) {
+    long long i; double d;
+    if (v_isnum(a) && b.t == T_TEXT && text_num(b.s, b.n, &i, &d)) b = v_real(d);
+    else if (v_isnum(b) && a.t == T_TEXT && text_num(a.s, a.n, &i, &d)) a = v_real(d);
+    return v_cmp(a, b);
+}
+
+/* malloc'd copy (for values that must outlive the row arena) */
+static val v_keep(val v) {
+    if (v.t == T_TEXT) {
+        char *p = (char *)malloc(v.n + 1);
+        if (!p) abort();
+        memcpy(p, v.s, v.n); p[v.n] = '\0';
+        v.s = p;
+    }
+    return v;
+}
+static void v_drop(val *v) { if (v->t == T_TEXT) free((void *)v->s); *v = v_null(); }
+
+/* canonical key for hashing (join: numeric-looking text joins numbers) */
+static void v_canon(sbuf *b, val v, int affinity) {
+    long long i; double d;
+    if (v.t == T_TEXT && affinity) {
+        int k = text_num(v.s, v.n, &i, &d);
+        if (k == 1) v = v_int(i); else if (k == 2) v = v_real(d);
+    }
+    if (v.t == T_REAL && v.r == floor(v.r) && fabs(v.r) < 9.0e18) v = v_int((long long)v.r);
+    switch (v.t) {
+    case T_NULL: sb_putn(b, "N", 2); break;
+    case T_INT: sb_printf(b, "i%lld", v.i); sb_putn(b, "", 1); break;
+    case T_REAL: sb_printf(b, "r%.17g", v.r); sb_putn(b, "", 1); break;
+    default: sb_putn(b, "t", 1); sb_putn(b, v.s, v.n); sb_putn(b, "", 1); break;
+    }
+}
+
+/* ============================================================================
+ * JSON (flat objects; nested values are kept as their raw text)
+ * ============================================================================ */
+
+typedef struct { const char *k; val v; } jfield;
+typedef struct { jfield *f; int n; } jobj;
+
+static void json_ws(const char **p, const char *e) { while (*p < e && isspace((unsigned char)**p)) (*p)++; }
+
+static void utf8_put(char **o, unsigned cp) {
+    char *q = *o;
+    if (cp < 0x80) *q++ = (char)cp;
+    else if (cp < 0x800) { *q++ = (char)(0xC0 | (cp >> 6)); *q++ = (char)(0x80 | (cp & 0x3F)); }
+    else if (cp < 0x10000) { *q++ = (char)(0xE0 | (cp >> 12)); *q++ = (char)(0x80 | ((cp >> 6) & 0x3F)); *q++ = (char)(0x80 | (cp & 0x3F)); }
+    else { *q++ = (char)(0xF0 | (cp >> 18)); *q++ = (char)(0x80 | ((cp >> 12) & 0x3F)); *q++ = (char)(0x80 | ((cp >> 6) & 0x3F)); *q++ = (char)(0x80 | (cp & 0x3F)); }
+    *o = q;
+}
+static int hex4(const char *p, const char *e, unsigned *out) {
+    if (e - p < 4) return -1;
+    unsigned v = 0;
+    for (int k = 0; k < 4; k++) {
+        char c = p[k]; v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+        else return -1;
+    }
+    *out = v; return 0;
+}
+static int json_str(arena *a, const char **pp, const char *e, const char **out, size_t *olen) {
+    const char *p = *pp;
+    if (p >= e || *p != '"') return -1;
+    p++;
+    char *buf = (char *)ar_alloc(a, (size_t)(e - p) + 1), *o = buf;
+    while (p < e && *p != '"') {
+        if (*p == '\\' && p + 1 < e) {
+            p++;
+            switch (*p) {
+            case 'n': *o++ = '\n'; break; case 't': *o++ = '\t'; break;
+            case 'r': *o++ = '\r'; break; case 'b': *o++ = '\b'; break;
+            case 'f': *o++ = '\f'; break;
+            case 'u': {
+                unsigned cp;
+                if (hex4(p + 1, e, &cp)) return -1;
+                p += 4;
+                if (cp >= 0xD800 && cp < 0xDC00 && p + 6 < e && p[1] == '\\' && p[2] == 'u') {
+                    unsigned lo;
+                    if (!hex4(p + 3, e, &lo) && lo >= 0xDC00 && lo < 0xE000) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); p += 6;
+                    }
+                }
+                utf8_put(&o, cp);
+                break;
+            }
+            default: *o++ = *p; break;
+            }
+            p++;
+        } else *o++ = *p++;
+    }
+    if (p >= e) return -1;
+    *o = '\0';
+    *out = buf; *olen = (size_t)(o - buf);
+    *pp = p + 1;
+    return 0;
+}
+static int json_skip_nested(const char **pp, const char *e) {
+    int depth = 0; const char *p = *pp;
+    while (p < e) {
+        char c = *p;
+        if (c == '"') { p++; while (p < e && *p != '"') { if (*p == '\\') p++; p++; } if (p >= e) return -1; }
+        else if (c == '{' || c == '[') depth++;
+        else if (c == '}' || c == ']') { depth--; if (depth == 0) { *pp = p + 1; return 0; } }
+        p++;
+    }
+    return -1;
+}
+static int json_parse(arena *a, const char *s, size_t n, jobj *out) {
+    out->f = NULL; out->n = 0;
+    if (!s) return -1;
+    const char *p = s, *e = s + n;
+    json_ws(&p, e);
+    if (p >= e || *p != '{') return -1;
+    p++;
+    int cap = 8;
+    out->f = (jfield *)ar_alloc(a, sizeof(jfield) * (size_t)cap);
+    json_ws(&p, e);
+    if (p < e && *p == '}') return 0;
+    for (;;) {
+        json_ws(&p, e);
+        const char *k; size_t kl;
+        if (json_str(a, &p, e, &k, &kl)) return -1;
+        json_ws(&p, e);
+        if (p >= e || *p != ':') return -1;
+        p++; json_ws(&p, e);
+        if (p >= e) return -1;
+        val v = v_null();
+        if (*p == '"') {
+            const char *sv; size_t sl;
+            if (json_str(a, &p, e, &sv, &sl)) return -1;
+            v = v_text(sv, sl);
+        } else if (*p == '{' || *p == '[') {
+            const char *st = p;
+            if (json_skip_nested(&p, e)) return -1;
+            v = v_text(st, (size_t)(p - st));
+        } else if (e - p >= 4 && !memcmp(p, "null", 4)) { p += 4; }
+        else if (e - p >= 4 && !memcmp(p, "true", 4)) { p += 4; v = v_int(1); }
+        else if (e - p >= 5 && !memcmp(p, "false", 5)) { p += 5; v = v_int(0); }
+        else {
+            const char *st = p;
+            while (p < e && (isdigit((unsigned char)*p) || *p == '-' || *p == '+' || *p == '.' || *p == 'e' || *p == 'E')) p++;
+            long long i; double d;
+            int k = text_num(st, (size_t)(p - st), &i, &d);
+            if (k == 1) v = v_int(i); else if (k == 2) v = v_real(d); else return -1;
+        }
+        if (out->n == cap) {
+            jfield *nf = (jfield *)ar_alloc(a, sizeof(jfield) * (size_t)cap * 2);
+            memcpy(nf, out->f, sizeof(jfield) * (size_t)cap);
+            out->f = nf; cap *= 2;
+        }
+        out->f[out->n].k = k; out->f[out->n].v = v; out->n++;
+        json_ws(&p, e);
+        if (p < e && *p == ',') { p++; continue; }
+        if (p < e && *p == '}') return 0;
+        return -1;
+    }
+}
+static jfield *jobj_find(jobj *o, const char *k) {
+    for (int i = 0; i < o->n; i++) if (strcasecmp(o->f[i].k, k) == 0) return &o->f[i];
+    return NULL;
+}
+static void json_put_str(sbuf *b, const char *s, size_t n) {
+    sb_putn(b, "\"", 1);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') sb_putn(b, "\\\"", 2);
+        else if (c == '\\') sb_putn(b, "\\\\", 2);
+        else if (c == '\n') sb_putn(b, "\\n", 2);
+        else if (c == '\r') sb_putn(b, "\\r", 2);
+        else if (c == '\t') sb_putn(b, "\\t", 2);
+        else if (c < 0x20) sb_printf(b, "\\u%04x", c);
+        else sb_putn(b, (const char *)&s[i], 1);
+    }
+    sb_putn(b, "\"", 1);
+}
+static void json_put_val(sbuf *b, val v) {
+    switch (v.t) {
+    case T_NULL: sb_puts(b, "null"); break;
+    case T_INT: sb_printf(b, "%lld", v.i); break;
+    case T_REAL:
+        if (isfinite(v.r)) {
+            char tmp[40]; snprintf(tmp, sizeof tmp, "%.17g", v.r);
+            sb_puts(b, tmp);
+            if (!strpbrk(tmp, ".eE")) sb_puts(b, ".0");     /* keep REAL as REAL on read-back */
+        } else sb_puts(b, "null");
+        break;
+    default: json_put_str(b, v.s, v.n); break;
+    }
+}
+
+/* ============================================================================
+ * Tokens
+ * ============================================================================ */
+
+enum { K_EOF, K_ID, K_QID, K_NUM, K_STR, K_OP };
+typedef struct { int k; const char *s; size_t n; } tok;
+
+static int tokenize(const char *sql, size_t len, tok **out, int *nout, char **err) {
+    int cap = 64, n = 0;
+    tok *t = (tok *)malloc(sizeof(tok) * (size_t)cap);
+    if (!t) return -1;
+    const char *p = sql, *e = sql + len;
+    while (p < e) {
+        if (isspace((unsigned char)*p)) { p++; continue; }
+        if (p + 1 < e && p[0] == '-' && p[1] == '-') { while (p < e && *p != '\n') p++; continue; }
+        if (p + 1 < e && p[0] == '/' && p[1] == '*') { p += 2; while (p + 1 < e && !(p[0] == '*' && p[1] == '/')) p++; p += 2; continue; }
+        if (n + 2 >= cap) { cap *= 2; tok *nt = (tok *)realloc(t, sizeof(tok) * (size_t)cap); if (!nt) { free(t); return -1; } t = nt; }
+        tok k; k.s = p;
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            while (p < e && (isalnum((unsigned char)*p) || *p == '_' || *p == '$')) p++;
+            k.k = K_ID;
+        } else if (isdigit((unsigned char)*p) || (*p == '.' && p + 1 < e && isdigit((unsigned char)p[1]))) {
+            while (p < e && (isdigit((unsigned char)*p) || *p == '.')) p++;
+            if (p < e && (*p == 'e' || *p == 'E')) { p++; if (p < e && (*p == '+' || *p == '-')) p++; while (p < e && isdigit((unsigned char)*p)) p++; }
+            k.k = K_NUM;
+        } else if (*p == '\'') {
+            p++;
+            while (p < e) { if (*p == '\'') { if (p + 1 < e && p[1] == '\'') { p += 2; continue; } break; } p++; }
+            if (p >= e) { *err = xstrdup("unrecognized token: unterminated string"); free(t); return -1; }
+            p++; k.k = K_STR;
+        } else if (*p == '"' || *p == '`' || *p == '[') {
+            char close = *p == '[' ? ']' : *p;
+            p++;
+            while (p < e && *p != close) p++;
+            if (p >= e) { *err = xstrdup("unrecognized token: unterminated identifier"); free(t); return -1; }
+            p++; k.k = K_QID;
+        } else {
+            static const char *two[] = { "<=", ">=", "<>", "!=", "==", "||", NULL };
+            k.k = K_OP;
+            int m = 0;
+            for (int i = 0; two[i]; i++) if (p + 1 < e && p[0] == two[i][0] && p[1] == two[i][1]) { m = 2; break; }
+            if (!m) {
+                if (!strchr("(),;.*+-/%=<>", *p)) {
+                    char msg[64]; snprintf(msg, sizeof msg, "unrecognized token: \"%c\"", *p);
+                    *err = xstrdup(msg); free(t); return -1;
+                }
+                m = 1;
+            }
+            p += m;
+        }
+        k.n = (size_t)(p - k.s);
+        t[n++] = k;
+    }
+    t[n].k = K_EOF; t[n].s = e; t[n].n = 0;
+    *out = t; *nout = n;
+    return 0;
+}
+
+/* ============================================================================
+ * AST
+ * ============================================================================ */
+
+enum { X_LIT, X_COL, X_NEG, X_NOT, X_BIN, X_AND, X_OR, X_ISNULL, X_LIKE, X_IN, X_BETWEEN, X_FUNC, X_AGG };
+enum { B_EQ, B_NE, B_LT, B_LE, B_GT, B_GE, B_ADD, B_SUB, B_MUL, B_DIV, B_MOD, B_CAT };
+enum { A_COUNT, A_SUM, A_AVG, A_MIN, A_MAX, A_TOTAL };
+enum { SP_NONE, SP_ROWID, SP_KEY, SP_PHI, SP_PARENT, SP_STRAND, SP_AUTH, SP_TS, SP_TYPE, SP_DELETED, SP_PAYLOAD };
+
+typedef struct expr expr;
+struct expr {
+    int op, fn, neg;
+    val lit;
+    char *tbl, *col;       /* X_COL / X_FUNC name */
+    int src, spec;         /* resolved column */
+    int aggi;              /* X_AGG slot */
+    expr *a, *b, *c;
+    expr **args; int nargs;
+};
+
+typedef struct { char *name, *alias; int history, left; expr *on; } srcdef;
+typedef struct { expr *e; char *alias, *text; int star; char *star_tbl; } rcol;
+typedef struct { expr *e; int desc, outcol; } ordt;
+
+typedef struct coldef { char *name, *type; int pk, notnull, has_def; val def; char *reft; } coldef;
+
+enum { S_SELECT, S_INSERT, S_UPDATE, S_DELETE, S_CREATE, S_DROP, S_BEGIN, S_COMMIT, S_ROLLBACK };
+
+typedef struct {
+    int kind;
+    /* select / update / delete */
+    int distinct;
+    rcol *cols; int ncols;
+    srcdef *src; int nsrc;
+    expr *where;
+    expr **group; int ngroup;
+    expr *having;
+    ordt *order; int norder;
+    expr *limit, *offset;
+    /* insert / update / create / drop */
+    char *table;
+    int conflict;          /* 0 abort, 1 replace, 2 ignore */
+    char **icols; int nicols;
+    expr ***rows; int nrows;
+    char **setc; expr **setv; int nset;
+    coldef *defs; int ndefs; int ifne;
+    const char *sql_start, *sql_end;
+} stmt;
+
+typedef struct { tok *t; int i, n; arena *a; char *err; const char *sql; } parser;
+
+static tok *P(parser *p) { return &p->t[p->i]; }
+static int is_kw(tok *t, const char *kw) { return t->k == K_ID && strlen(kw) == t->n && strncasecmp(t->s, kw, t->n) == 0; }
+static int is_op(tok *t, const char *op) { return t->k == K_OP && strlen(op) == t->n && strncmp(t->s, op, t->n) == 0; }
+static int accept_kw(parser *p, const char *kw) { if (is_kw(P(p), kw)) { p->i++; return 1; } return 0; }
+static int accept_op(parser *p, const char *op) { if (is_op(P(p), op)) { p->i++; return 1; } return 0; }
+static void perr(parser *p, const char *what) {
+    if (p->err) return;
+    char msg[256];
+    tok *t = P(p);
+    if (what) snprintf(msg, sizeof msg, "%s", what);
+    else if (t->k == K_EOF) snprintf(msg, sizeof msg, "incomplete input");
+    else snprintf(msg, sizeof msg, "near \"%.*s\": syntax error", (int)(t->n > 40 ? 40 : t->n), t->s);
+    p->err = xstrdup(msg);
+}
+static int expect_kw(parser *p, const char *kw) { if (accept_kw(p, kw)) return 1; perr(p, NULL); return 0; }
+static int expect_op(parser *p, const char *op) { if (accept_op(p, op)) return 1; perr(p, NULL); return 0; }
+
+static const char *RESERVED[] = { "FROM", "WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING", "JOIN", "LEFT",
+    "INNER", "CROSS", "ON", "AS", "AND", "OR", "NOT", "IS", "IN", "LIKE", "BETWEEN", "ASC", "DESC", "HISTORY",
+    "UNION", "SET", "VALUES", "SELECT", "BY", "NULL", "DISTINCT", "OUTER", NULL };
+static int is_reserved(tok *t) {
+    if (t->k != K_ID) return 0;
+    for (int i = 0; RESERVED[i]; i++) if (is_kw(t, RESERVED[i])) return 1;
+    return 0;
+}
+/* identifier (bare or quoted) -> arena string */
+static char *ident(parser *p) {
+    tok *t = P(p);
+    if (t->k == K_ID && !is_reserved(t)) { p->i++; return ar_strndup(p->a, t->s, t->n); }
+    if (t->k == K_QID) { p->i++; return ar_strndup(p->a, t->s + 1, t->n - 2); }
+    perr(p, NULL);
+    return NULL;
+}
+
+static expr *mk(parser *p, int op) { expr *e = (expr *)ar_zalloc(p->a, sizeof(expr)); e->op = op; e->src = -1; e->aggi = -1; return e; }
+
+static expr *p_expr(parser *p);
+
+static expr *p_primary(parser *p) {
+    tok *t = P(p);
+    if (p->err) return NULL;
+    if (t->k == K_NUM) {
+        p->i++;
+        expr *e = mk(p, X_LIT);
+        long long i; double d;
+        int k = text_num(t->s, t->n, &i, &d);
+        if (k == 1) e->lit = v_int(i); else if (k == 2) e->lit = v_real(d); else { perr(p, NULL); return NULL; }
+        return e;
+    }
+    if (t->k == K_STR) {
+        p->i++;
+        expr *e = mk(p, X_LIT);
+        char *s = (char *)ar_alloc(p->a, t->n), *o = s;
+        for (size_t k = 1; k + 1 < t->n; k++) { *o++ = t->s[k]; if (t->s[k] == '\'') k++; }
+        *o = '\0';
+        e->lit = v_text(s, (size_t)(o - s));
+        return e;
+    }
+    if (is_kw(t, "NULL")) { p->i++; return mk(p, X_LIT); }
+    if (is_kw(t, "TRUE")) { p->i++; expr *e = mk(p, X_LIT); e->lit = v_int(1); return e; }
+    if (is_kw(t, "FALSE")) { p->i++; expr *e = mk(p, X_LIT); e->lit = v_int(0); return e; }
+    if (accept_op(p, "(")) {
+        expr *e = p_expr(p);
+        expect_op(p, ")");
+        return e;
+    }
+    if ((t->k == K_ID || t->k == K_QID) && !(t->k == K_ID && is_reserved(t))) {
+        /* function call? */
+        if (t->k == K_ID && is_op(&p->t[p->i + 1], "(")) {
+            char *name = ar_strndup(p->a, t->s, t->n);
+            p->i += 2;
+            static const char *aggs[] = { "COUNT", "SUM", "AVG", "MIN", "MAX", "TOTAL", NULL };
+            int agg = -1;
+            for (int k = 0; aggs[k]; k++) if (!strcasecmp(name, aggs[k])) agg = k;
+            expr **args = NULL; int na = 0, cap = 0;
+            int star = 0;
+            if (accept_op(p, "*")) star = 1;
+            else if (!is_op(P(p), ")")) {
+                do {
+                    if (na == cap) { cap = cap ? cap * 2 : 4; expr **nn = (expr **)ar_alloc(p->a, sizeof(expr *) * (size_t)cap); if (na) memcpy(nn, args, sizeof(expr *) * (size_t)na); args = nn; }
+                    args[na++] = p_expr(p);
+                    if (p->err) return NULL;
+                } while (accept_op(p, ","));
+            }
+            if (!expect_op(p, ")")) return NULL;
+            /* MIN/MAX with two or more args are scalar in SQLite; keep aggregate only for 0/1 */
+            if (agg >= 0 && (star || na == 1) && !(agg != A_COUNT && star)) {
+                expr *e = mk(p, X_AGG); e->fn = agg; e->a = star ? NULL : args[0];
+                return e;
+            }
+            if (star) { perr(p, "wrong use of *"); return NULL; }
+            expr *e = mk(p, X_FUNC); e->col = name; e->args = args; e->nargs = na;
+            return e;
+        }
+        char *a = ident(p);
+        expr *e = mk(p, X_COL);
+        if (accept_op(p, ".")) { e->tbl = a; e->col = ident(p); }
+        else e->col = a;
+        return e;
+    }
+    perr(p, NULL);
+    return NULL;
+}
+static expr *p_unary(parser *p) {
+    if (accept_op(p, "-")) { expr *e = mk(p, X_NEG); e->a = p_unary(p); return e; }
+    if (accept_op(p, "+")) return p_unary(p);
+    return p_primary(p);
+}
+static expr *bin(parser *p, int fn, expr *a, expr *b) { expr *e = mk(p, X_BIN); e->fn = fn; e->a = a; e->b = b; return e; }
+static expr *p_concat(parser *p) {
+    expr *e = p_unary(p);
+    while (!p->err && accept_op(p, "||")) e = bin(p, B_CAT, e, p_unary(p));
+    return e;
+}
+static expr *p_mul(parser *p) {
+    expr *e = p_concat(p);
+    for (;;) {
+        if (accept_op(p, "*")) e = bin(p, B_MUL, e, p_concat(p));
+        else if (accept_op(p, "/")) e = bin(p, B_DIV, e, p_concat(p));
+        else if (accept_op(p, "%")) e = bin(p, B_MOD, e, p_concat(p));
+        else return e;
+    }
+}
+static expr *p_add(parser *p) {
+    expr *e = p_mul(p);
+    for (;;) {
+        if (accept_op(p, "+")) e = bin(p, B_ADD, e, p_mul(p));
+        else if (accept_op(p, "-")) e = bin(p, B_SUB, e, p_mul(p));
+        else return e;
+    }
+}
+static expr *p_rel(parser *p) {
+    expr *e = p_add(p);
+    for (;;) {
+        if (accept_op(p, "<=")) e = bin(p, B_LE, e, p_add(p));
+        else if (accept_op(p, ">=")) e = bin(p, B_GE, e, p_add(p));
+        else if (accept_op(p, "<")) e = bin(p, B_LT, e, p_add(p));
+        else if (accept_op(p, ">")) e = bin(p, B_GT, e, p_add(p));
+        else return e;
+    }
+}
+static expr *p_eq(parser *p) {
+    expr *e = p_rel(p);
+    for (;;) {
+        if (p->err) return e;
+        if (accept_op(p, "=") || accept_op(p, "==")) { e = bin(p, B_EQ, e, p_rel(p)); continue; }
+        if (accept_op(p, "!=") || accept_op(p, "<>")) { e = bin(p, B_NE, e, p_rel(p)); continue; }
+        if (accept_kw(p, "IS")) {
+            int neg = accept_kw(p, "NOT");
+            if (accept_kw(p, "NULL")) { expr *n = mk(p, X_ISNULL); n->a = e; n->neg = neg; e = n; continue; }
+            /* IS / IS NOT <expr>: null-safe equality */
+            expr *rhs = p_rel(p);
+            expr *f = mk(p, X_FUNC); f->col = ar_strndup(p->a, "__is", 4);
+            f->args = (expr **)ar_alloc(p->a, sizeof(expr *) * 2); f->args[0] = e; f->args[1] = rhs; f->nargs = 2;
+            if (neg) { expr *n = mk(p, X_NOT); n->a = f; e = n; } else e = f;
+            continue;
+        }
+        int save = p->i;
+        int neg = accept_kw(p, "NOT");
+        if (accept_kw(p, "LIKE")) { expr *n = mk(p, X_LIKE); n->a = e; n->b = p_rel(p); n->neg = neg; e = n; continue; }
+        if (accept_kw(p, "BETWEEN")) {
+            expr *n = mk(p, X_BETWEEN); n->a = e; n->b = p_rel(p);
+            expect_kw(p, "AND");
+            n->c = p_rel(p); n->neg = neg; e = n; continue;
+        }
+        if (accept_kw(p, "IN")) {
+            expr *n = mk(p, X_IN); n->a = e; n->neg = neg;
+            expect_op(p, "(");
+            int cap = 0;
+            if (!is_op(P(p), ")")) {
+                do {
+                    if (n->nargs == cap) { cap = cap ? cap * 2 : 4; expr **nn = (expr **)ar_alloc(p->a, sizeof(expr *) * (size_t)cap); if (n->nargs) memcpy(nn, n->args, sizeof(expr *) * (size_t)n->nargs); n->args = nn; }
+                    n->args[n->nargs++] = p_expr(p);
+                } while (!p->err && accept_op(p, ","));
+            }
+            expect_op(p, ")");
+            e = n; continue;
+        }
+        p->i = save;
+        return e;
+    }
+}
+static expr *p_not(parser *p) {
+    if (accept_kw(p, "NOT")) { expr *e = mk(p, X_NOT); e->a = p_not(p); return e; }
+    return p_eq(p);
+}
+static expr *p_and(parser *p) {
+    expr *e = p_not(p);
+    while (!p->err && accept_kw(p, "AND")) { expr *n = mk(p, X_AND); n->a = e; n->b = p_not(p); e = n; }
+    return e;
+}
+static expr *p_expr(parser *p) {
+    expr *e = p_and(p);
+    while (!p->err && accept_kw(p, "OR")) { expr *n = mk(p, X_OR); n->a = e; n->b = p_and(p); e = n; }
+    return e;
+}
+
+/* generic growable arrays inside the arena */
+#define GROW(p, arr, n, cap, T) do { if ((n) == (cap)) { int _c = (cap) ? (cap) * 2 : 4; T *_nn = (T *)ar_alloc((p)->a, sizeof(T) * (size_t)_c); if (n) memcpy(_nn, (arr), sizeof(T) * (size_t)(n)); (arr) = _nn; (cap) = _c; } } while (0)
+
+static void p_select(parser *p, stmt *s) {
+    s->kind = S_SELECT;
+    if (accept_kw(p, "DISTINCT")) s->distinct = 1; else accept_kw(p, "ALL");
+    int cap = 0;
+    do {
+        GROW(p, s->cols, s->ncols, cap, rcol);
+        rcol *c = &s->cols[s->ncols++];
+        memset(c, 0, sizeof *c);
+        if (accept_op(p, "*")) { c->star = 1; continue; }
+        if ((P(p)->k == K_ID || P(p)->k == K_QID) && is_op(&p->t[p->i + 1], ".") && is_op(&p->t[p->i + 2], "*")) {
+            c->star = 1; c->star_tbl = ident(p); p->i += 2; continue;
+        }
+        const char *st = P(p)->s;
+        c->e = p_expr(p);
+        if (p->err) return;
+        const char *en = p->t[p->i - 1].s + p->t[p->i - 1].n;
+        c->text = ar_strndup(p->a, st, (size_t)(en - st));
+        if (accept_kw(p, "AS")) c->alias = ident(p);
+        else if (P(p)->k == K_QID || (P(p)->k == K_ID && !is_reserved(P(p)))) c->alias = ident(p);
+    } while (!p->err && accept_op(p, ","));
+    if (p->err) return;
+    if (accept_kw(p, "FROM")) {
+        int scap = 0;
+        int first = 1;
+        for (;;) {
+            int left = 0;
+            if (!first) {
+                if (accept_op(p, ",")) { }
+                else if (accept_kw(p, "LEFT")) { accept_kw(p, "OUTER"); expect_kw(p, "JOIN"); left = 1; }
+                else if (accept_kw(p, "INNER") || accept_kw(p, "CROSS")) { expect_kw(p, "JOIN"); }
+                else if (accept_kw(p, "JOIN")) { }
+                else break;
+            }
+            if (p->err) return;
+            GROW(p, s->src, s->nsrc, scap, srcdef);
+            srcdef *d = &s->src[s->nsrc++];
+            memset(d, 0, sizeof *d);
+            d->name = ident(p);
+            d->left = left;
+            if (p->err) return;
+            if (accept_kw(p, "AS")) d->alias = ident(p);
+            else if (P(p)->k == K_QID || (P(p)->k == K_ID && !is_reserved(P(p)))) d->alias = ident(p);
+            if (accept_kw(p, "HISTORY")) d->history = 1;
+            if (!first && accept_kw(p, "ON")) d->on = p_expr(p);
+            first = 0;
+            if (p->err) return;
+        }
+    }
+    if (accept_kw(p, "WHERE")) s->where = p_expr(p);
+    if (accept_kw(p, "GROUP")) {
+        expect_kw(p, "BY");
+        int gcap = 0;
+        do { GROW(p, s->group, s->ngroup, gcap, expr *); s->group[s->ngroup++] = p_expr(p); } while (!p->err && accept_op(p, ","));
+        if (accept_kw(p, "HAVING")) s->having = p_expr(p);
+    }
+    if (accept_kw(p, "ORDER")) {
+        expect_kw(p, "BY");
+        int ocap = 0;
+        do {
+            GROW(p, s->order, s->norder, ocap, ordt);
+            ordt *o = &s->order[s->norder++];
+            o->e = p_expr(p); o->outcol = -1; o->desc = 0;
+            if (accept_kw(p, "DESC")) o->desc = 1; else accept_kw(p, "ASC");
+        } while (!p->err && accept_op(p, ","));
+    }
+    if (accept_kw(p, "LIMIT")) {
+        s->limit = p_expr(p);
+        if (accept_kw(p, "OFFSET")) s->offset = p_expr(p);
+        else if (accept_op(p, ",")) { s->offset = s->limit; s->limit = p_expr(p); }
+    }
+}
+
+static int is_constraint_kw(tok *t) {
+    return is_kw(t, "PRIMARY") || is_kw(t, "REFERENCES") || is_kw(t, "NOT") || is_kw(t, "DEFAULT") ||
+           is_kw(t, "UNIQUE") || is_kw(t, "CHECK") || is_kw(t, "NULL") || is_kw(t, "COLLATE") ||
+           is_kw(t, "CONSTRAINT") || is_kw(t, "GENERATED");
+}
+
+static void p_create(parser *p, stmt *s) {
+    s->kind = S_CREATE;
+    if (!expect_kw(p, "TABLE")) return;
+    if (accept_kw(p, "IF")) { expect_kw(p, "NOT"); expect_kw(p, "EXISTS"); s->ifne = 1; }
+    s->table = ident(p);
+    if (!expect_op(p, "(")) return;
+    int cap = 0;
+    do {
+        if (p->err) return;
+        /* table constraints */
+        if (accept_kw(p, "PRIMARY")) {
+            expect_kw(p, "KEY"); expect_op(p, "(");
+            char *c = ident(p);
+            if (accept_op(p, ",")) { perr(p, "composite PRIMARY KEY is not supported in v0.3"); return; }
+            expect_op(p, ")");
+            for (int i = 0; i < s->ndefs; i++) if (c && !strcasecmp(s->defs[i].name, c)) s->defs[i].pk = 1;
+            continue;
+        }
+        if (accept_kw(p, "FOREIGN")) {
+            expect_kw(p, "KEY"); expect_op(p, "(");
+            char *c = ident(p); expect_op(p, ")");
+            expect_kw(p, "REFERENCES");
+            char *rt = ident(p);
+            if (accept_op(p, "(")) { ident(p); expect_op(p, ")"); }
+            for (int i = 0; i < s->ndefs; i++) if (c && !strcasecmp(s->defs[i].name, c)) s->defs[i].reft = rt;
+            continue;
+        }
+        if (is_kw(P(p), "UNIQUE") || is_kw(P(p), "CHECK") || is_kw(P(p), "CONSTRAINT")) { perr(p, "UNIQUE / CHECK / CONSTRAINT are not supported in v0.3"); return; }
+        GROW(p, s->defs, s->ndefs, cap, coldef);
+        coldef *d = &s->defs[s->ndefs++];
+        memset(d, 0, sizeof *d);
+        d->name = ident(p);
+        if (p->err) return;
+        /* type words */
+        sbuf ty = {0};
+        while (P(p)->k == K_ID && !is_constraint_kw(P(p))) {
+            if (ty.n) sb_putn(&ty, " ", 1);
+            sb_putn(&ty, P(p)->s, P(p)->n); p->i++;
+            if (accept_op(p, "(")) { sb_putn(&ty, "(", 1); while (!is_op(P(p), ")") && P(p)->k != K_EOF) { sb_putn(&ty, P(p)->s, P(p)->n); p->i++; } expect_op(p, ")"); sb_putn(&ty, ")", 1); }
+        }
+        d->type = ar_strndup(p->a, ty.s ? ty.s : "", ty.n);
+        free(ty.s);
+        for (;;) {
+            if (accept_kw(p, "PRIMARY")) { expect_kw(p, "KEY"); if (!accept_kw(p, "ASC")) accept_kw(p, "DESC"); accept_kw(p, "AUTOINCREMENT"); d->pk = 1; }
+            else if (accept_kw(p, "NOT")) { expect_kw(p, "NULL"); d->notnull = 1; }
+            else if (accept_kw(p, "NULL")) { }
+            else if (accept_kw(p, "DEFAULT")) {
+                expr *e = p_unary(p);
+                if (e && e->op == X_LIT) { d->has_def = 1; d->def = e->lit; }
+                else if (e && e->op == X_NEG && e->a && e->a->op == X_LIT) { d->has_def = 1; d->def = e->a->lit; if (d->def.t == T_INT) d->def.i = -d->def.i; else d->def.r = -d->def.r; }
+                else { perr(p, "DEFAULT must be a literal in v0.3"); return; }
+            }
+            else if (accept_kw(p, "REFERENCES")) { d->reft = ident(p); if (accept_op(p, "(")) { ident(p); expect_op(p, ")"); } }
+            else if (is_kw(P(p), "UNIQUE") || is_kw(P(p), "CHECK") || is_kw(P(p), "COLLATE") || is_kw(P(p), "GENERATED") || is_kw(P(p), "CONSTRAINT")) {
+                perr(p, "UNIQUE / CHECK / COLLATE / GENERATED are not supported in v0.3"); return;
+            }
+            else break;
+            if (p->err) return;
+        }
+    } while (!p->err && accept_op(p, ","));
+    expect_op(p, ")");
+}
+
+static void p_insert(parser *p, stmt *s) {
+    s->kind = S_INSERT;
+    if (accept_kw(p, "OR")) {
+        if (accept_kw(p, "REPLACE")) s->conflict = 1;
+        else if (accept_kw(p, "IGNORE")) s->conflict = 2;
+        else if (accept_kw(p, "ABORT") || accept_kw(p, "FAIL")) s->conflict = 0;
+        else { perr(p, NULL); return; }
+    }
+    if (!expect_kw(p, "INTO")) return;
+    s->table = ident(p);
+    int cap = 0;
+    if (accept_op(p, "(")) {
+        do { GROW(p, s->icols, s->nicols, cap, char *); s->icols[s->nicols++] = ident(p); } while (!p->err && accept_op(p, ","));
+        expect_op(p, ")");
+    }
+    if (!expect_kw(p, "VALUES")) return;
+    int rcap = 0;
+    do {
+        if (!expect_op(p, "(")) return;
+        GROW(p, s->rows, s->nrows, rcap, expr **);
+        expr **row = NULL; int n = 0, c = 0;
+        do { GROW(p, row, n, c, expr *); row[n++] = p_expr(p); } while (!p->err && accept_op(p, ","));
+        expect_op(p, ")");
+        GROW(p, row, n, c, expr *);
+        row[n] = NULL;
+        s->rows[s->nrows++] = row;
+    } while (!p->err && accept_op(p, ","));
+}
+
+static void p_update(parser *p, stmt *s) {
+    s->kind = S_UPDATE;
+    s->table = ident(p);
+    if (!expect_kw(p, "SET")) return;
+    int cap = 0, cap2 = 0;
+    do {
+        GROW(p, s->setc, s->nset, cap, char *);
+        s->setc[s->nset] = ident(p);
+        expect_op(p, "=");
+        int n = s->nset;
+        GROW(p, s->setv, n, cap2, expr *);
+        s->setv[s->nset] = p_expr(p);
+        s->nset++;
+    } while (!p->err && accept_op(p, ","));
+    if (accept_kw(p, "WHERE")) s->where = p_expr(p);
+}
+
+static void p_stmt(parser *p, stmt *s) {
+    memset(s, 0, sizeof *s);
+    s->sql_start = P(p)->s;
+    if (accept_kw(p, "SELECT")) p_select(p, s);
+    else if (accept_kw(p, "INSERT")) p_insert(p, s);
+    else if (accept_kw(p, "REPLACE")) { /* REPLACE INTO */ tok *t = P(p); (void)t; s->kind = S_INSERT; p_insert(p, s); s->conflict = 1; }
+    else if (accept_kw(p, "UPDATE")) p_update(p, s);
+    else if (accept_kw(p, "DELETE")) { s->kind = S_DELETE; expect_kw(p, "FROM"); s->table = ident(p); if (accept_kw(p, "WHERE")) s->where = p_expr(p); }
+    else if (accept_kw(p, "CREATE")) p_create(p, s);
+    else if (accept_kw(p, "DROP")) { s->kind = S_DROP; expect_kw(p, "TABLE"); if (accept_kw(p, "IF")) { expect_kw(p, "EXISTS"); s->ifne = 1; } s->table = ident(p); }
+    else if (accept_kw(p, "BEGIN")) { s->kind = S_BEGIN; accept_kw(p, "TRANSACTION"); }
+    else if (accept_kw(p, "COMMIT") || accept_kw(p, "END")) { s->kind = S_COMMIT; accept_kw(p, "TRANSACTION"); }
+    else if (accept_kw(p, "ROLLBACK")) { s->kind = S_ROLLBACK; accept_kw(p, "TRANSACTION"); }
+    else perr(p, NULL);
+    if (!p->err && P(p)->k != K_EOF && !is_op(P(p), ";")) perr(p, NULL);
+    s->sql_end = P(p)->s;
+}
+
+/* ============================================================================
+ * Database + schema
+ * ============================================================================ */
+
+#define SCHEMA_TYPE "__schema"
+
+typedef struct schema {
+    char name[ZCHG_STORE_TYPE_MAX + 1];
+    char *sql;
+    arena ar;                 /* holds the parsed column defs */
+    coldef *defs; int ndefs;
+    int key;                  /* column index of PRIMARY KEY, -1 = rowid */
+    int ref;                  /* column index of REFERENCES, -1 = none */
+    long long next_rowid; int rowid_known;
+    struct schema *next;
+} schema;
+
+struct hdgl_db {
+    zchg_store_t *store;
+    zchg_store_t own;
+    int owns;
+    char *secret;
+    schema *schemas;
+    int changes;
+};
+
+static schema *find_schema(hdgl_db *db, const char *name) {
+    for (schema *s = db->schemas; s; s = s->next) if (!strcasecmp(s->name, name)) return s;
+    return NULL;
+}
+static int col_index(schema *sc, const char *c) {
+    for (int i = 0; i < sc->ndefs; i++) if (!strcasecmp(sc->defs[i].name, c)) return i;
+    return -1;
+}
+static void free_schema(schema *s) { ar_free(&s->ar); free(s->sql); free(s); }
+
+/* parse a CREATE TABLE text into a schema (owns its own arena) */
+static schema *schema_from_sql(const char *sql, char **err) {
+    schema *sc = (schema *)calloc(1, sizeof(schema));
+    if (!sc) return NULL;
+    tok *t; int n;
+    if (tokenize(sql, strlen(sql), &t, &n, err)) { free(sc); return NULL; }
+    parser p = { t, 0, n, &sc->ar, NULL, sql };
+    if (!accept_kw(&p, "CREATE")) perr(&p, NULL);
+    stmt s;
+    memset(&s, 0, sizeof s);
+    if (!p.err) p_create(&p, &s);
+    free(t);
+    if (p.err) { if (err) *err = p.err; else free(p.err); free_schema(sc); return NULL; }
+    if (strlen(s.table) > ZCHG_STORE_TYPE_MAX) { if (err) *err = xstrdup("table name longer than 31 characters"); free_schema(sc); return NULL; }
+    if (!strcmp(s.table, SCHEMA_TYPE) || strchr(s.table, '/')) { if (err) *err = xstrdup("reserved table name"); free_schema(sc); return NULL; }
+    snprintf(sc->name, sizeof sc->name, "%s", s.table);
+    sc->sql = xstrdup(sql);
+    sc->defs = s.defs; sc->ndefs = s.ndefs;
+    sc->key = -1; sc->ref = -1;
+    for (int i = 0; i < s.ndefs; i++) {
+        for (int j = 0; j < i; j++) if (!strcasecmp(s.defs[i].name, s.defs[j].name)) {
+            if (err) { char m[128]; snprintf(m, sizeof m, "duplicate column name: %s", s.defs[i].name); *err = xstrdup(m); }
+            free_schema(sc); return NULL;
+        }
+        if (s.defs[i].pk) {
+            if (sc->key >= 0) { if (err) *err = xstrdup("table has more than one primary key"); free_schema(sc); return NULL; }
+            sc->key = i;
+        }
+        if (s.defs[i].reft) {
+            if (sc->ref >= 0) { if (err) *err = xstrdup("v0.3 allows one REFERENCES column per table (it becomes the row's lattice parent)"); free_schema(sc); return NULL; }
+            sc->ref = i;
+        }
+    }
+    return sc;
+}
+
+static void load_one_schema(zchg_store_record_t *r, void *user) {
+    hdgl_db *db = (hdgl_db *)user;
+    arena a = {0};
+    jobj o;
+    if (json_parse(&a, r->payload, r->payload_len, &o) == 0) {
+        jfield *f = jobj_find(&o, "sql");
+        if (f && f->v.t == T_TEXT) {
+            schema *sc = schema_from_sql(f->v.s, NULL);
+            if (sc) { sc->next = db->schemas; db->schemas = sc; }
+        }
+    }
+    ar_free(&a);
+}
+
+static int db_init(hdgl_db *db) {
+    zchg_store_scan_type(db->store, SCHEMA_TYPE, load_one_schema, db);
+    return HDGL_OK;
+}
+
+int hdgl_open_ex(const char *dir, const char *secret, uint32_t strand_count, hdgl_db **out) {
+    if (!out) return HDGL_ERROR;
+    *out = NULL;
+    hdgl_db *db = (hdgl_db *)calloc(1, sizeof(hdgl_db));
+    if (!db) return HDGL_ERROR;
+    if (secret && *secret) db->secret = xstrdup(secret);
+    if (zchg_store_open_ex(&db->own, dir, db->secret, db->secret ? strlen(db->secret) : 0,
+                           strand_count, 0, 0, 1) != 0) {
+        free(db->secret); free(db); return HDGL_ERROR;
+    }
+    db->store = &db->own; db->owns = 1;
+    db_init(db);
+    *out = db;
+    return HDGL_OK;
+}
+int hdgl_open(const char *dir, const char *secret, hdgl_db **out) { return hdgl_open_ex(dir, secret, 0, out); }
+
+int hdgl_wrap(zchg_store_t *store, hdgl_db **out) {
+    if (!store || !out) return HDGL_ERROR;
+    hdgl_db *db = (hdgl_db *)calloc(1, sizeof(hdgl_db));
+    if (!db) return HDGL_ERROR;
+    db->store = store;
+    db_init(db);
+    *out = db;
+    return HDGL_OK;
+}
+
+void hdgl_close(hdgl_db *db) {
+    if (!db) return;
+    while (db->schemas) { schema *n = db->schemas->next; free_schema(db->schemas); db->schemas = n; }
+    if (db->owns) { zchg_store_flush(db->store); zchg_store_close(db->store); }
+    free(db->secret);
+    free(db);
+}
+void hdgl_free(void *p) { free(p); }
+int hdgl_changes(hdgl_db *db) { return db ? db->changes : 0; }
+zchg_store_t *hdgl_store(hdgl_db *db) { return db ? db->store : NULL; }
+
+/* ============================================================================
+ * Execution context
+ * ============================================================================ */
+
+enum { M_SCAN, M_PK, M_KEY, M_PHI, M_HASH };
+
+typedef struct hent { char *k; size_t kl; zchg_store_record_t **r; int n, cap; struct hent *next; } hent;
+typedef struct { hent **b; size_t nb, cnt; } htab;
+
+static uint64_t fnv(const char *s, size_t n) { uint64_t h = 1469598103934665603ULL; for (size_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ULL; } return h; }
+static hent *ht_get(htab *h, const char *k, size_t kl, int create) {
+    if (!h->b) { if (!create) return NULL; h->nb = 1024; h->b = (hent **)calloc(h->nb, sizeof(hent *)); if (!h->b) abort(); }
+    uint64_t x = fnv(k, kl);
+    for (hent *e = h->b[x % h->nb]; e; e = e->next) if (e->kl == kl && !memcmp(e->k, k, kl)) return e;
+    if (!create) return NULL;
+    if (h->cnt > h->nb * 2) {
+        size_t nb = h->nb * 4;
+        hent **b = (hent **)calloc(nb, sizeof(hent *));
+        if (!b) abort();
+        for (size_t i = 0; i < h->nb; i++) for (hent *e = h->b[i], *nx; e; e = nx) { nx = e->next; uint64_t y = fnv(e->k, e->kl); e->next = b[y % nb]; b[y % nb] = e; }
+        free(h->b); h->b = b; h->nb = nb;
+    }
+    hent *e = (hent *)calloc(1, sizeof(hent));
+    if (!e) abort();
+    e->k = (char *)malloc(kl ? kl : 1); if (!e->k) abort();
+    memcpy(e->k, k, kl); e->kl = kl;
+    e->next = h->b[x % h->nb]; h->b[x % h->nb] = e; h->cnt++;
+    return e;
+}
+static void ht_free(htab *h) {
+    if (!h->b) return;
+    for (size_t i = 0; i < h->nb; i++) for (hent *e = h->b[i], *nx; e; e = nx) { nx = e->next; free(e->k); free(e->r); free(e); }
+    free(h->b); h->b = NULL; h->nb = h->cnt = 0;
+}
+static void hent_push(hent *e, zchg_store_record_t *r) {
+    if (e->n == e->cap) { e->cap = e->cap ? e->cap * 2 : 2; e->r = (zchg_store_record_t **)realloc(e->r, sizeof(*e->r) * (size_t)e->cap); if (!e->r) abort(); }
+    e->r[e->n++] = r;
+}
+
+typedef struct {
+    char tname[ZCHG_STORE_TYPE_MAX + 1];
+    const char *alias;
+    schema *sc;
+    int history, left;
+    expr *on;
+    int mode; expr *probe; expr *inner; htab ht;
+    zchg_store_record_t *rec, *prec;
+    jobj obj;
+    zchg_store_record_t **hist; size_t nhist, hcap;
+    char **cols; int ncols;   /* columns for '*' */
+} source;
+
+typedef struct { long long cnt, isum; double sum; int allint, has; val best; } aggst;
+
+typedef struct group {
+    char *k; size_t kl;
+    zchg_store_record_t **recs;
+    aggst *st;
+    struct group *next, *hnext;
+} group;
+
+typedef struct { val *out; val *keys; } orow;
+
+typedef struct ctx {
+    hdgl_db *db;
+    stmt *s;
+    arena *ar;             /* per-row scratch */
+    source *src; int nsrc;
+    char *err;
+    /* output */
+    expr **oexpr; char **oname; int nout;
+    hdgl_callback cb; void *user; int aborted;
+    long long limit, offset, emitted;
+    /* grouping */
+    expr **aggs; int naggs, aggcap;
+    int grouped, presort;
+    group *g;              /* group being finalized */
+    group **gb; size_t gnb; group *ghead, *gtail; size_t gcount;
+    /* distinct */
+    htab dist;
+    /* order */
+    orow *rows; size_t nrows, rcap;
+    /* update / delete */
+    int mode;
+    char **pk_old; char **pk_new; char **pj; char **pref; size_t npend, pcap;
+} ctx;
+
+static void cerr(ctx *c, const char *fmt, ...) {
+    if (c->err) return;
+    char buf[512]; va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
+    c->err = xstrdup(buf);
+}
+
+static int spec_of(const char *c) {
+    static const struct { const char *n; int s; } t[] = {
+        { "rowid", SP_ROWID }, { "_key", SP_KEY }, { "_phi", SP_PHI }, { "_parent", SP_PARENT },
+        { "_strand", SP_STRAND }, { "_authority", SP_AUTH }, { "_ts", SP_TS }, { "_type", SP_TYPE },
+        { "_deleted", SP_DELETED }, { "_payload", SP_PAYLOAD }, { NULL, 0 } };
+    for (int i = 0; t[i].n; i++) if (!strcasecmp(c, t[i].n)) return t[i].s;
+    return SP_NONE;
+}
+
+static void row_reset(ctx *c) {
+    ar_reset(c->ar);
+    for (int i = 0; i < c->nsrc; i++) c->src[i].prec = NULL;
+}
+
+/* Decoded-column cache: the first time a live row is read, its JSON is
+ * parsed once and packed into one malloc block hung on the record
+ * (rec->_cols). The store frees it when the row's payload changes. History
+ * copies are temporary and are parsed into the row arena instead. */
+typedef struct { int n; jfield f[]; } colcache;
+
+static colcache *pack_cols(jobj *o) {
+    size_t sz = sizeof(colcache) + sizeof(jfield) * (size_t)o->n;
+    for (int i = 0; i < o->n; i++) { sz += strlen(o->f[i].k) + 1; if (o->f[i].v.t == T_TEXT) sz += o->f[i].v.n + 1; }
+    colcache *cc = (colcache *)malloc(sz);
+    if (!cc) return NULL;
+    cc->n = o->n;
+    char *p = (char *)&cc->f[o->n];
+    for (int i = 0; i < o->n; i++) {
+        size_t kl = strlen(o->f[i].k) + 1;
+        memcpy(p, o->f[i].k, kl); cc->f[i].k = p; p += kl;
+        cc->f[i].v = o->f[i].v;
+        if (o->f[i].v.t == T_TEXT) {
+            memcpy(p, o->f[i].v.s, o->f[i].v.n); p[o->f[i].v.n] = '\0';
+            cc->f[i].v.s = p; p += o->f[i].v.n + 1;
+        }
+    }
+    return cc;
+}
+
+static jobj *src_obj(ctx *c, source *s) {
+    if (s->prec != s->rec) {
+        zchg_store_record_t *r = s->rec;
+        if (!s->history && r->_cols) {
+            colcache *cc = (colcache *)r->_cols;
+            s->obj.f = cc->f; s->obj.n = cc->n;
+        } else {
+            if (json_parse(c->ar, r->payload, r->payload_len, &s->obj) != 0) { s->obj.n = 0; s->obj.f = NULL; }
+            if (!s->history) {
+                colcache *cc = pack_cols(&s->obj);
+                if (cc) { r->_cols = cc; s->obj.f = cc->f; s->obj.n = cc->n; }
+            }
+        }
+        s->prec = s->rec;
+    }
+    return &s->obj;
+}
+
+static val col_value(ctx *c, source *s, expr *e) {
+    zchg_store_record_t *r = s->rec;
+    if (!r) return v_null();
+    char tmp[32];
+    switch (e->spec) {
+    case SP_ROWID: {
+        if (!r->key) return v_null();
+        const char *sl = strchr(r->key, '/');
+        const char *k = sl ? sl + 1 : r->key;
+        long long i; double d;
+        if (text_num(k, strlen(k), &i, &d) == 1) return v_int(i);
+        return v_text(k, strlen(k));
+    }
+    case SP_KEY: return r->key ? v_text(r->key, strlen(r->key)) : v_null();
+    case SP_PHI: snprintf(tmp, sizeof tmp, "%016llx", (unsigned long long)r->phi_addr); return v_text(ar_strndup(c->ar, tmp, 16), 16);
+    case SP_PARENT: return r->lattice_ref[0] ? v_text(r->lattice_ref, strlen(r->lattice_ref)) : v_null();
+    case SP_STRAND: return v_int(r->strand_id);
+    case SP_AUTH: return v_real(r->authority_w);
+    case SP_TS: return v_int((long long)r->last_ts);
+    case SP_TYPE: return v_text(r->record_type, strlen(r->record_type));
+    case SP_DELETED: return v_int(r->deleted);
+    case SP_PAYLOAD: return v_text(r->payload ? r->payload : "", r->payload_len);
+    default: break;
+    }
+    jobj *o = src_obj(c, s);
+    /* rows of one table usually keep the same field order: try the last hit first */
+    if (e->aggi >= 0 && e->aggi < o->n && strcasecmp(o->f[e->aggi].k, e->col) == 0) return o->f[e->aggi].v;
+    for (int i = 0; i < o->n; i++) if (strcasecmp(o->f[i].k, e->col) == 0) { e->aggi = i; return o->f[i].v; }
+    return v_null();
+}
+
+static val eval(ctx *c, expr *e);
+
+static int like_match(const char *p, size_t pn, const char *s, size_t sn) {
+    size_t pi = 0, si = 0, star = (size_t)-1, ss = 0;
+    while (si < sn) {
+        if (pi < pn && (p[pi] == '_' || tolower((unsigned char)p[pi]) == tolower((unsigned char)s[si]))) { pi++; si++; }
+        else if (pi < pn && p[pi] == '%') { star = pi++; ss = si; }
+        else if (star != (size_t)-1) { pi = star + 1; si = ++ss; }
+        else return 0;
+    }
+    while (pi < pn && p[pi] == '%') pi++;
+    return pi == pn;
+}
+
+static val arith(ctx *c, int fn, val a, val b) {
+    if (a.t == T_NULL || b.t == T_NULL) return v_null();
+    if (fn == B_CAT) {
+        size_t la, lb;
+        const char *sa = v_str(c->ar, a, &la), *sb = v_str(c->ar, b, &lb);
+        char *o = (char *)ar_alloc(c->ar, la + lb + 1);
+        memcpy(o, sa, la); memcpy(o + la, sb, lb); o[la + lb] = '\0';
+        return v_text(o, la + lb);
+    }
+    long long ia, ib; double da, db;
+    int ka = a.t == T_INT ? 1 : a.t == T_REAL ? 2 : text_num(a.s, a.n, &ia, &da);
+    int kb = b.t == T_INT ? 1 : b.t == T_REAL ? 2 : text_num(b.s, b.n, &ib, &db);
+    if (a.t == T_INT) ia = a.i; else if (a.t == T_REAL) da = a.r; else if (ka == 0) { ka = 1; ia = 0; }
+    if (b.t == T_INT) ib = b.i; else if (b.t == T_REAL) db = b.r; else if (kb == 0) { kb = 1; ib = 0; }
+    if (ka == 1 && kb == 1) {
+        switch (fn) {
+        case B_ADD: return v_int((long long)((unsigned long long)ia + (unsigned long long)ib));
+        case B_SUB: return v_int((long long)((unsigned long long)ia - (unsigned long long)ib));
+        case B_MUL: return v_int((long long)((unsigned long long)ia * (unsigned long long)ib));
+        case B_DIV: if (ib == 0 || (ia == (-9223372036854775807LL - 1) && ib == -1)) return v_null(); return v_int(ia / ib);
+        case B_MOD: if (ib == 0 || ib == -1) return ib == 0 ? v_null() : v_int(0); return v_int(ia % ib);
+        }
+    }
+    double x = ka == 1 ? (double)ia : da, y = kb == 1 ? (double)ib : db;
+    switch (fn) {
+    case B_ADD: return v_real(x + y);
+    case B_SUB: return v_real(x - y);
+    case B_MUL: return v_real(x * y);
+    case B_DIV: if (y == 0.0) return v_null(); return v_real(x / y);
+    case B_MOD: { long long xi = (long long)x, yi = (long long)y; if (yi == 0) return v_null(); return v_real((double)(xi % yi)); }
+    }
+    return v_null();
+}
+
+static val agg_result(ctx *c, expr *e) {
+    if (!c->g) { cerr(c, "misuse of aggregate function"); return v_null(); }
+    aggst *a = &c->g->st[e->aggi];
+    switch (e->fn) {
+    case A_COUNT: return v_int(a->cnt);
+    case A_SUM: if (!a->has) return v_null(); return a->allint ? v_int(a->isum) : v_real(a->sum);
+    case A_TOTAL: return v_real(a->sum);
+    case A_AVG: if (!a->has) return v_null(); return v_real(a->sum / (double)a->cnt);
+    case A_MIN: case A_MAX: return a->has ? a->best : v_null();
+    }
+    return v_null();
+}
+
+static val call_func(ctx *c, expr *e) {
+    const char *f = e->col;
+    int n = e->nargs;
+    val a = n > 0 ? eval(c, e->args[0]) : v_null();
+    if (!strcmp(f, "__is")) { val b = eval(c, e->args[1]); if (a.t == T_NULL || b.t == T_NULL) return v_int(a.t == b.t); return v_int(v_cmp_aff(a, b) == 0); }
+    if (!strcasecmp(f, "COALESCE") || !strcasecmp(f, "IFNULL")) {
+        for (int i = 0; i < n; i++) { val v = i ? eval(c, e->args[i]) : a; if (v.t != T_NULL) return v; }
+        return v_null();
+    }
+    if (!strcasecmp(f, "MIN") || !strcasecmp(f, "MAX")) {   /* scalar, 2+ args */
+        int mx = !strcasecmp(f, "MAX");
+        val best = a;
+        for (int i = 1; i < n; i++) { val v = eval(c, e->args[i]); if (v.t == T_NULL) return v_null(); if (best.t == T_NULL) return v_null(); int k = v_cmp(v, best); if (mx ? k > 0 : k < 0) best = v; }
+        return best;
+    }
+    if (n < 1) { cerr(c, "wrong number of arguments to function %s()", f); return v_null(); }
+    if (!strcasecmp(f, "TYPEOF")) {
+        static const char *nm[] = { "null", "integer", "real", "text" };
+        return v_text(nm[a.t], strlen(nm[a.t]));
+    }
+    if (a.t == T_NULL) return v_null();
+    if (!strcasecmp(f, "LOWER") || !strcasecmp(f, "UPPER")) {
+        size_t l; const char *s = v_str(c->ar, a, &l);
+        char *o = ar_strndup(c->ar, s, l);
+        for (size_t i = 0; i < l; i++) o[i] = (char)(f[0] == 'L' || f[0] == 'l' ? tolower((unsigned char)o[i]) : toupper((unsigned char)o[i]));
+        return v_text(o, l);
+    }
+    if (!strcasecmp(f, "LENGTH")) {
+        size_t l; const char *s = v_str(c->ar, a, &l);
+        long long cnt = 0; for (size_t i = 0; i < l; i++) if (((unsigned char)s[i] & 0xC0) != 0x80) cnt++;
+        return v_int(cnt);
+    }
+    if (!strcasecmp(f, "ABS")) {
+        if (a.t == T_INT) return v_int(a.i < 0 ? -a.i : a.i);
+        return v_real(fabs(v_num(a)));
+    }
+    if (!strcasecmp(f, "ROUND")) {
+        int digits = n > 1 ? (int)v_num(eval(c, e->args[1])) : 0;
+        double m = pow(10.0, digits), x = v_num(a);
+        return v_real(round(x * m) / m);
+    }
+    if (!strcasecmp(f, "SUBSTR")) {
+        size_t l; const char *s = v_str(c->ar, a, &l);
+        long long st = n > 1 ? (long long)v_num(eval(c, e->args[1])) : 1;
+        long long len = n > 2 ? (long long)v_num(eval(c, e->args[2])) : (long long)l;
+        if (st < 0) st = (long long)l + st + 1;
+        if (st < 1) { len += st - 1; st = 1; }
+        if (st > (long long)l || len <= 0) return v_text("", 0);
+        if (st - 1 + len > (long long)l) len = (long long)l - (st - 1);
+        return v_text(s + st - 1, (size_t)len);
+    }
+    if (!strcasecmp(f, "PHI")) {
+        size_t l; const char *s = v_str(c->ar, a, &l);
+        char *k = ar_strndup(c->ar, s, l);
+        char tmp[17]; snprintf(tmp, sizeof tmp, "%016llx", (unsigned long long)zchg_store_phi_addr(k));
+        return v_text(ar_strndup(c->ar, tmp, 16), 16);
+    }
+    cerr(c, "no such function: %s", f);
+    return v_null();
+}
+
+static val eval(ctx *c, expr *e) {
+    if (c->err || !e) return v_null();
+    switch (e->op) {
+    case X_LIT: return e->lit;
+    case X_COL:
+        if (e->src >= 0) return col_value(c, &c->src[e->src], e);
+        for (int i = 0; i < c->nsrc; i++) {
+            source *s = &c->src[i];
+            if (!s->rec || s->sc) continue;
+            jfield *f = jobj_find(src_obj(c, s), e->col);
+            if (f) return f->v;
+        }
+        return v_null();
+    case X_NEG: {
+        val v = eval(c, e->a);
+        if (v.t == T_NULL) return v;
+        if (v.t == T_INT) return v_int(-v.i);
+        return v_real(-v_num(v));
+    }
+    case X_NOT: { val v = eval(c, e->a); if (v.t == T_NULL) return v; return v_int(!v_truthy(v)); }
+    case X_AND: {
+        val a = eval(c, e->a);
+        if (a.t != T_NULL && !v_truthy(a)) return v_int(0);
+        val b = eval(c, e->b);
+        if (b.t != T_NULL && !v_truthy(b)) return v_int(0);
+        if (a.t == T_NULL || b.t == T_NULL) return v_null();
+        return v_int(1);
+    }
+    case X_OR: {
+        val a = eval(c, e->a);
+        if (a.t != T_NULL && v_truthy(a)) return v_int(1);
+        val b = eval(c, e->b);
+        if (b.t != T_NULL && v_truthy(b)) return v_int(1);
+        if (a.t == T_NULL || b.t == T_NULL) return v_null();
+        return v_int(0);
+    }
+    case X_ISNULL: { val v = eval(c, e->a); return v_int((v.t == T_NULL) != e->neg); }
+    case X_LIKE: {
+        val a = eval(c, e->a), b = eval(c, e->b);
+        if (a.t == T_NULL || b.t == T_NULL) return v_null();
+        size_t la, lb; const char *sa = v_str(c->ar, a, &la), *sb = v_str(c->ar, b, &lb);
+        return v_int(like_match(sb, lb, sa, la) != e->neg);
+    }
+    case X_BETWEEN: {
+        val a = eval(c, e->a), lo = eval(c, e->b), hi = eval(c, e->c);
+        if (a.t == T_NULL || lo.t == T_NULL || hi.t == T_NULL) return v_null();
+        int in = v_cmp_aff(a, lo) >= 0 && v_cmp_aff(a, hi) <= 0;
+        return v_int(in != e->neg);
+    }
+    case X_IN: {
+        val a = eval(c, e->a);
+        if (a.t == T_NULL) return v_null();
+        int sawnull = 0;
+        for (int i = 0; i < e->nargs; i++) {
+            val b = eval(c, e->args[i]);
+            if (b.t == T_NULL) { sawnull = 1; continue; }
+            if (v_cmp_aff(a, b) == 0) return v_int(!e->neg);
+        }
+        if (sawnull) return v_null();
+        return v_int(e->neg);
+    }
+    case X_BIN: {
+        val a = eval(c, e->a), b = eval(c, e->b);
+        if (e->fn <= B_GE) {
+            if (a.t == T_NULL || b.t == T_NULL) return v_null();
+            int k = v_cmp_aff(a, b);
+            switch (e->fn) {
+            case B_EQ: return v_int(k == 0); case B_NE: return v_int(k != 0);
+            case B_LT: return v_int(k < 0);  case B_LE: return v_int(k <= 0);
+            case B_GT: return v_int(k > 0);  default: return v_int(k >= 0);
+            }
+        }
+        return arith(c, e->fn, a, b);
+    }
+    case X_FUNC: return call_func(c, e);
+    case X_AGG: return agg_result(c, e);
+    }
+    return v_null();
+}
+
+/* ============================================================================
+ * Planning helpers
+ * ============================================================================ */
+
+static source *find_src(ctx *c, const char *name, int *idx) {
+    for (int i = 0; i < c->nsrc; i++) {
+        source *s = &c->src[i];
+        if ((s->alias && !strcasecmp(s->alias, name)) || (!s->alias && !strcasecmp(s->tname, name))) { *idx = i; return s; }
+    }
+    for (int i = 0; i < c->nsrc; i++) if (!strcasecmp(c->src[i].tname, name)) { *idx = i; return &c->src[i]; }
+    return NULL;
+}
+
+static int resolve(ctx *c, expr *e, int allow_agg) {
+    if (!e || c->err) return c->err ? -1 : 0;
+    switch (e->op) {
+    case X_COL: {
+        int sp = spec_of(e->col);
+        if (e->tbl) {
+            int idx;
+            source *s = find_src(c, e->tbl, &idx);
+            if (!s) { cerr(c, "no such column: %s.%s", e->tbl, e->col); return -1; }
+            e->src = idx;
+            if (s->sc && col_index(s->sc, e->col) >= 0) { e->spec = SP_NONE; return 0; }
+            e->spec = sp;
+            if (!sp && s->sc) { cerr(c, "no such column: %s.%s", e->tbl, e->col); return -1; }
+            return 0;
+        }
+        for (int i = 0; i < c->nsrc; i++)
+            if (c->src[i].sc && col_index(c->src[i].sc, e->col) >= 0) { e->src = i; e->spec = SP_NONE; return 0; }
+        if (sp) { if (c->nsrc == 0) { cerr(c, "no such column: %s", e->col); return -1; } e->src = 0; e->spec = sp; return 0; }
+        int schemaless = 0;
+        for (int i = 0; i < c->nsrc; i++) if (!c->src[i].sc) schemaless++;
+        if (!schemaless && c->s) {
+            /* a select-list alias, as SQLite allows in WHERE / GROUP BY / HAVING */
+            for (int k = 0; k < c->s->ncols; k++) {
+                rcol *rc = &c->s->cols[k];
+                if (rc->alias && rc->e && !strcasecmp(rc->alias, e->col) && rc->e != e) {
+                    *e = *rc->e;
+                    return resolve(c, e, allow_agg);
+                }
+            }
+        }
+        if (!schemaless) { cerr(c, "no such column: %s", e->col); return -1; }
+        if (c->nsrc == 1) e->src = 0;
+        return 0;
+    }
+    case X_AGG:
+        if (!allow_agg) { cerr(c, "misuse of aggregate function"); return -1; }
+        if (e->a) resolve(c, e->a, 0);
+        if (c->naggs == c->aggcap) { c->aggcap = c->aggcap ? c->aggcap * 2 : 8; c->aggs = (expr **)realloc(c->aggs, sizeof(expr *) * (size_t)c->aggcap); if (!c->aggs) abort(); }
+        e->aggi = c->naggs;
+        c->aggs[c->naggs++] = e;
+        return c->err ? -1 : 0;
+    default: break;
+    }
+    resolve(c, e->a, allow_agg); resolve(c, e->b, allow_agg); resolve(c, e->c, allow_agg);
+    for (int i = 0; i < e->nargs; i++) resolve(c, e->args[i], allow_agg);
+    return c->err ? -1 : 0;
+}
+
+/* bitmask of sources an expression reads; ~0 when unknown */
+static unsigned refmask(expr *e) {
+    if (!e) return 0;
+    if (e->op == X_COL) return e->src < 0 ? ~0u : (1u << e->src);
+    if (e->op == X_AGG) return ~0u;
+    unsigned m = refmask(e->a) | refmask(e->b) | refmask(e->c);
+    for (int i = 0; i < e->nargs; i++) m |= refmask(e->args[i]);
+    return m;
+}
+
+static int conjuncts(expr *e, expr **out, int max, int n) {
+    if (!e || n >= max) return n;
+    if (e->op == X_AND) { n = conjuncts(e->a, out, max, n); return conjuncts(e->b, out, max, n); }
+    out[n++] = e;
+    return n;
+}
+
+/* is expr a column of source i usable as an index probe target? */
+static int probe_mode(source *s, int i, expr *e) {
+    if (!e || e->op != X_COL || e->src != i || s->history) return M_SCAN;
+    if (e->spec == SP_PHI) return M_PHI;
+    if (e->spec == SP_KEY) return M_KEY;
+    if (e->spec == SP_ROWID) return M_PK;
+    if (e->spec == SP_NONE && s->sc && s->sc->key >= 0 && !strcasecmp(s->sc->defs[s->sc->key].name, e->col)) return M_PK;
+    return M_SCAN;
+}
+
+static void plan_source(ctx *c, int i, expr *cond, unsigned allowed) {
+    source *s = &c->src[i];
+    expr *cj[64];
+    int n = conjuncts(cond, cj, 64, 0);
+    int best = M_SCAN; expr *bp = NULL, *bi = NULL;
+    for (int k = 0; k < n; k++) {
+        expr *e = cj[k];
+        if (e->op != X_BIN || e->fn != B_EQ) continue;
+        for (int side = 0; side < 2; side++) {
+            expr *in = side ? e->b : e->a, *pr = side ? e->a : e->b;
+            if (refmask(in) != (1u << i)) continue;
+            unsigned pm = refmask(pr);
+            if (pm & ~allowed) continue;
+            int m = probe_mode(s, i, in);
+            if (m != M_SCAN) { if (best == M_SCAN || best == M_HASH) { best = m; bp = pr; bi = in; } }
+            else if (i > 0 && pm != 0 && best == M_SCAN) { best = M_HASH; bp = pr; bi = in; }
+        }
+    }
+    s->mode = best; s->probe = bp; s->inner = bi;
+}
+
+/* iterate rows of a source's table (index or history) */
+static int rec_in_table(source *s, zchg_store_record_t *r) {
+    return r && !r->deleted && strncmp(r->record_type, s->tname, ZCHG_STORE_TYPE_MAX) == 0;
+}
+
+static void hist_cb(zchg_store_record_t *r, void *user) {
+    source *s = (source *)user;
+    if (s->nhist == s->hcap) { s->hcap = s->hcap ? s->hcap * 2 : 64; s->hist = (zchg_store_record_t **)realloc(s->hist, sizeof(*s->hist) * s->hcap); if (!s->hist) abort(); }
+    zchg_store_record_t *cp = (zchg_store_record_t *)malloc(sizeof *cp);
+    if (!cp) abort();
+    *cp = *r;
+    cp->_next = (struct zchg_store_record *)(uintptr_t)(s->nhist + 1);   /* copy only: file-order sequence for a stable sort */
+    cp->_cols = NULL;
+    cp->key = r->key ? xstrdup(r->key) : NULL;
+    cp->payload = (char *)malloc(r->payload_len + 1);
+    if (!cp->payload) abort();
+    memcpy(cp->payload, r->payload, r->payload_len); cp->payload[r->payload_len] = '\0';
+    s->hist[s->nhist++] = cp;
+}
+
+static int hist_cmp(const void *a, const void *b) {
+    const zchg_store_record_t *x = *(zchg_store_record_t *const *)a, *y = *(zchg_store_record_t *const *)b;
+    if (x->last_ts != y->last_ts) return x->last_ts < y->last_ts ? -1 : 1;
+    uintptr_t a1 = (uintptr_t)x->_next, b1 = (uintptr_t)y->_next;      /* same millisecond: keep file order */
+    return a1 < b1 ? -1 : a1 > b1;
+}
+
+static void hash_canon(ctx *c, expr *e, sbuf *b, int *isnull) {
+    val v = eval(c, e);
+    b->n = 0;
+    *isnull = v.t == T_NULL;
+    if (!*isnull) v_canon(b, v, 1);
+}
+
+static void build_hash(ctx *c, int i) {
+    source *s = &c->src[i];
+    sbuf kb = {0};
+    zchg_store_t *st = c->db->store;
+    zchg_store_record_t **rows = NULL;
+    size_t n = s->history ? s->nhist : zchg_store_type_rows(st, s->tname, &rows);
+    for (size_t k = 0; k < n && !c->err; k++) {
+        zchg_store_record_t *r = s->history ? s->hist[k] : rows[k];
+        if (!s->history && r->deleted) continue;
+        row_reset(c);
+        s->rec = r; s->prec = NULL;
+        int isnull;
+        hash_canon(c, s->inner, &kb, &isnull);
+        if (isnull) continue;
+        hent *h = ht_get(&s->ht, kb.s, kb.n, 1);
+        hent_push(h, r);
+    }
+    s->rec = NULL;
+    free(kb.s);
+    row_reset(c);
+}
+
+/* ============================================================================
+ * Row sink: WHERE -> group / distinct / order / emit / update / delete
+ * ============================================================================ */
+
+static int emit_vals(ctx *c, val *v) {
+    if (c->offset > 0) { c->offset--; return 0; }
+    if (c->limit >= 0 && c->emitted >= c->limit) return 1;
+    char **sv = (char **)ar_alloc(c->ar, sizeof(char *) * (size_t)(c->nout ? c->nout : 1));
+    for (int i = 0; i < c->nout; i++) sv[i] = (char *)v_str(c->ar, v[i], NULL);
+    c->emitted++;
+    if (c->cb && c->cb(c->user, c->nout, sv, c->oname)) { c->aborted = 1; return 1; }
+    if (c->limit >= 0 && c->emitted >= c->limit) return 1;
+    return 0;
+}
+
+/* evaluate output columns for the current row/group, then dedupe/sort/emit */
+static int produce(ctx *c) {
+    val *v = (val *)ar_alloc(c->ar, sizeof(val) * (size_t)(c->nout ? c->nout : 1));
+    for (int i = 0; i < c->nout; i++) v[i] = eval(c, c->oexpr[i]);
+    if (c->err) return 1;
+    if (c->s->distinct) {
+        sbuf kb = {0};
+        for (int i = 0; i < c->nout; i++) v_canon(&kb, v[i], 0);
+        hent *h = ht_get(&c->dist, kb.s ? kb.s : "", kb.n, 0);
+        if (h) { free(kb.s); return 0; }
+        ht_get(&c->dist, kb.s ? kb.s : "", kb.n, 1);
+        free(kb.s);
+    }
+    if (c->s->norder) {
+        if (c->nrows == c->rcap) { c->rcap = c->rcap ? c->rcap * 2 : 256; c->rows = (orow *)realloc(c->rows, sizeof(orow) * c->rcap); if (!c->rows) abort(); }
+        orow *o = &c->rows[c->nrows++];
+        o->out = (val *)malloc(sizeof(val) * (size_t)(c->nout ? c->nout : 1));
+        o->keys = (val *)malloc(sizeof(val) * (size_t)c->s->norder);
+        if (!o->out || !o->keys) abort();
+        for (int i = 0; i < c->nout; i++) o->out[i] = v_keep(v[i]);
+        for (int k = 0; k < c->s->norder; k++) {
+            ordt *ot = &c->s->order[k];
+            o->keys[k] = ot->outcol >= 0 ? v_keep(v[ot->outcol]) : v_keep(eval(c, ot->e));
+        }
+        return c->err ? 1 : 0;
+    }
+    return emit_vals(c, v);
+}
+
+static group *group_find(ctx *c, const char *k, size_t kl) {
+    if (!c->gb) { c->gnb = 1024; c->gb = (group **)calloc(c->gnb, sizeof(group *)); if (!c->gb) abort(); }
+    uint64_t h = fnv(k, kl);
+    for (group *g = c->gb[h % c->gnb]; g; g = g->hnext) if (g->kl == kl && !memcmp(g->k, k, kl)) return g;
+    if (c->gcount > c->gnb * 2) {
+        size_t nb = c->gnb * 4;
+        group **b = (group **)calloc(nb, sizeof(group *));
+        if (!b) abort();
+        for (group *g = c->ghead; g; g = g->next) { uint64_t y = fnv(g->k, g->kl); g->hnext = b[y % nb]; b[y % nb] = g; }
+        free(c->gb); c->gb = b; c->gnb = nb;
+    }
+    group *g = (group *)calloc(1, sizeof(group));
+    if (!g) abort();
+    g->k = (char *)malloc(kl ? kl : 1); if (!g->k) abort();
+    memcpy(g->k, k, kl); g->kl = kl;
+    g->recs = (zchg_store_record_t **)calloc((size_t)(c->nsrc ? c->nsrc : 1), sizeof(*g->recs));
+    g->st = (aggst *)calloc((size_t)(c->naggs ? c->naggs : 1), sizeof(aggst));
+    if (!g->recs || !g->st) abort();
+    for (int i = 0; i < c->naggs; i++) g->st[i].allint = 1;
+    for (int i = 0; i < c->nsrc; i++) g->recs[i] = c->src[i].rec;
+    uint64_t y = fnv(k, kl);
+    g->hnext = c->gb[y % c->gnb]; c->gb[y % c->gnb] = g;
+    if (c->gtail) c->gtail->next = g; else c->ghead = g;
+    c->gtail = g; c->gcount++;
+    return g;
+}
+
+static void agg_step(ctx *c, group *g) {
+    for (int i = 0; i < c->naggs; i++) {
+        expr *e = c->aggs[i];
+        aggst *a = &g->st[i];
+        if (!e->a) { a->cnt++; continue; }
+        val v = eval(c, e->a);
+        if (v.t == T_NULL) continue;
+        a->cnt++;
+        if (e->fn == A_MIN || e->fn == A_MAX) {
+            if (!a->has || (e->fn == A_MIN ? v_cmp(v, a->best) < 0 : v_cmp(v, a->best) > 0)) { v_drop(&a->best); a->best = v_keep(v); }
+            a->has = 1;
+            continue;
+        }
+        a->has = 1;
+        long long i2; double d;
+        if (v.t == T_INT) { a->isum += v.i; a->sum += (double)v.i; }
+        else if (v.t == T_REAL) { a->allint = 0; a->sum += v.r; }
+        else { int k = text_num(v.s, v.n, &i2, &d); if (k == 1) { a->isum += i2; a->sum += d; } else { a->allint = 0; a->sum += k ? d : 0.0; } }
+    }
+}
+
+static void pend_push(ctx *c, const char *oldk, const char *newk, char *json, const char *ref) {
+    if (c->npend == c->pcap) {
+        c->pcap = c->pcap ? c->pcap * 2 : 64;
+        c->pk_old = (char **)realloc(c->pk_old, sizeof(char *) * c->pcap);
+        c->pk_new = (char **)realloc(c->pk_new, sizeof(char *) * c->pcap);
+        c->pj = (char **)realloc(c->pj, sizeof(char *) * c->pcap);
+        c->pref = (char **)realloc(c->pref, sizeof(char *) * c->pcap);
+        if (!c->pk_old || !c->pk_new || !c->pj || !c->pref) abort();
+    }
+    c->pk_old[c->npend] = xstrdup(oldk);
+    c->pk_new[c->npend] = newk ? xstrdup(newk) : NULL;
+    c->pj[c->npend] = json;
+    c->pref[c->npend] = ref ? xstrdup(ref) : NULL;
+    c->npend++;
+}
+
+static int update_row(ctx *c);
+
+static int row_done(ctx *c) {
+    if (c->s->where) {
+        val w = eval(c, c->s->where);
+        if (c->err) return 1;
+        if (!v_truthy(w)) return 0;
+    }
+    if (c->mode == S_DELETE) {
+        zchg_store_record_t *r = c->src[0].rec;
+        if (!r->key) { cerr(c, "row %016llx was written by v0.2 without its key; delete it with the C API", (unsigned long long)r->phi_addr); return 1; }
+        pend_push(c, r->key, NULL, NULL, NULL);
+        return 0;
+    }
+    if (c->mode == S_UPDATE) return update_row(c);
+    if (c->grouped) {
+        sbuf kb = {0};
+        for (int i = 0; i < c->s->ngroup; i++) v_canon(&kb, eval(c, c->s->group[i]), 0);
+        if (c->err) { free(kb.s); return 1; }
+        group *g = group_find(c, kb.s ? kb.s : "", kb.n);
+        free(kb.s);
+        agg_step(c, g);
+        return c->err ? 1 : 0;
+    }
+    return produce(c);
+}
+
+static int run_level(ctx *c, int lvl);
+
+/* rowid order for plain scans (what sqlite3 users expect without ORDER BY) */
+typedef struct { zchg_store_record_t *r; int isint; long long i; } skey;
+static int skey_cmp(const void *a, const void *b) {
+    const skey *x = a, *y = b;
+    if (x->isint != y->isint) return x->isint ? -1 : 1;
+    if (x->isint == 1) return x->i < y->i ? -1 : x->i > y->i;
+    if (x->isint == 0) return strcmp(x->r->key, y->r->key);
+    return x->r->phi_addr < y->r->phi_addr ? -1 : x->r->phi_addr > y->r->phi_addr;
+}
+static skey *sorted_scan(source *s, zchg_store_t *st, size_t *n) {
+    size_t cap = 256, k = 0;
+    skey *a = (skey *)malloc(sizeof(skey) * cap);
+    if (!a) abort();
+    zchg_store_record_t **rows;
+    size_t nr = zchg_store_type_rows(st, s->tname, &rows);
+    for (size_t i = 0; i < nr; i++) {
+        zchg_store_record_t *r = rows[i];
+        if (r->deleted) continue;
+        if (k == cap) { cap *= 2; a = (skey *)realloc(a, sizeof(skey) * cap); if (!a) abort(); }
+        a[k].r = r; a[k].isint = 2; a[k].i = 0;
+        if (r->key) {
+            const char *sl = strchr(r->key, '/');
+            const char *t = sl ? sl + 1 : r->key;
+            double d;
+            a[k].isint = text_num(t, strlen(t), &a[k].i, &d) == 1 ? 1 : 0;
+        }
+        k++;
+    }
+    qsort(a, k, sizeof(skey), skey_cmp);
+    *n = k;
+    return a;
+}
+
+static int try_rec(ctx *c, int lvl, zchg_store_record_t *r, int *matched) {
+    source *s = &c->src[lvl];
+    if (lvl == 0) row_reset(c);
+    s->rec = r; s->prec = NULL;
+    if (lvl > 0 && s->on) {
+        val v = eval(c, s->on);
+        if (c->err) return 1;
+        if (!v_truthy(v)) return 0;
+    }
+    *matched = 1;
+    return run_level(c, lvl + 1);
+}
+
+static int run_level(ctx *c, int lvl) {
+    if (c->err) return 1;
+    if (lvl == c->nsrc) return row_done(c);
+    source *s = &c->src[lvl];
+    zchg_store_t *st = c->db->store;
+    int matched = 0, stop = 0;
+    switch (s->mode) {
+    case M_PK: case M_KEY: case M_PHI: {
+        val pv = eval(c, s->probe);
+        if (c->err) return 1;
+        zchg_store_record_t *r = NULL;
+        if (pv.t != T_NULL) {
+            size_t l; const char *t = v_str(c->ar, pv, &l);
+            if (s->mode == M_PHI) {
+                char *e;
+                char *tt = ar_strndup(c->ar, t, l);
+                unsigned long long a = strtoull(tt, &e, 16);
+                if (*e == '\0' && l > 0) r = zchg_store_get_by_addr(st, a);
+            } else if (s->mode == M_KEY) {
+                r = zchg_store_get(st, ar_strndup(c->ar, t, l));
+            } else {
+                long long i; double d;
+                if (pv.t == T_REAL && text_num(t, l, &i, &d) && d == floor(d)) { t = v_str(c->ar, v_int((long long)d), &l); }
+                size_t tl = strlen(s->tname);
+                char *k = (char *)ar_alloc(c->ar, tl + 1 + l + 1);
+                memcpy(k, s->tname, tl); k[tl] = '/'; memcpy(k + tl + 1, t, l); k[tl + 1 + l] = '\0';
+                r = zchg_store_get(st, k);
+            }
+            if (r && !rec_in_table(s, r)) r = NULL;
+        }
+        if (r) stop = try_rec(c, lvl, r, &matched);
+        break;
+    }
+    case M_HASH: {
+        sbuf kb = {0};
+        int isnull;
+        hash_canon(c, s->probe, &kb, &isnull);
+        hent *h = isnull ? NULL : ht_get(&s->ht, kb.s, kb.n, 0);
+        free(kb.s);
+        if (h) for (int k = 0; k < h->n && !stop; k++) stop = try_rec(c, lvl, h->r[k], &matched);
+        break;
+    }
+    default:
+        if (s->history) {
+            for (size_t k = 0; k < s->nhist && !stop; k++) stop = try_rec(c, lvl, s->hist[k], &matched);
+        } else if (lvl == 0 && c->presort) {
+            size_t n = 0;
+            skey *a = sorted_scan(s, st, &n);
+            for (size_t k = 0; k < n && !stop; k++) stop = try_rec(c, lvl, a[k].r, &matched);
+            free(a);
+        } else {
+            zchg_store_record_t **rows;
+            size_t nr = zchg_store_type_rows(st, s->tname, &rows);
+            for (size_t k = 0; k < nr && !stop; k++) {
+                if (rows[k]->deleted) continue;
+                stop = try_rec(c, lvl, rows[k], &matched);
+            }
+        }
+        break;
+    }
+    if (!stop && !matched && s->left && !c->err) {
+        s->rec = NULL; s->prec = NULL;
+        stop = run_level(c, lvl + 1);
+    }
+    s->rec = NULL; s->prec = NULL;
+    return stop || c->err;
+}
+
+/* ============================================================================
+ * Statement setup / teardown
+ * ============================================================================ */
+
+static void add_out(ctx *c, expr *e, const char *name, int *cap) {
+    if (c->nout == *cap) {
+        *cap = *cap ? *cap * 2 : 8;
+        c->oexpr = (expr **)realloc(c->oexpr, sizeof(expr *) * (size_t)*cap);
+        c->oname = (char **)realloc(c->oname, sizeof(char *) * (size_t)*cap);
+        if (!c->oexpr || !c->oname) abort();
+    }
+    c->oexpr[c->nout] = e;
+    c->oname[c->nout] = xstrdup(name);
+    c->nout++;
+}
+
+/* discover columns of a schemaless source (first-seen order over its rows) */
+static void discover_cols(ctx *c, int i, arena *pa) {
+    source *s = &c->src[i];
+    zchg_store_t *st = c->db->store;
+    char **cols = NULL; int n = 0, cap = 0;
+    zchg_store_record_t **rows = NULL;
+    size_t total = s->history ? s->nhist : zchg_store_type_rows(st, s->tname, &rows);
+    for (size_t k = 0; k < total; k++) {
+        zchg_store_record_t *r = s->history ? s->hist[k] : rows[k];
+        if (!s->history && r->deleted) continue;
+        row_reset(c);
+        s->rec = r; s->prec = NULL;
+        jobj *o = src_obj(c, s);
+        for (int f = 0; f < o->n; f++) {
+            int seen = 0;
+            for (int j = 0; j < n; j++) if (!strcasecmp(cols[j], o->f[f].k)) { seen = 1; break; }
+            if (seen) continue;
+            if (n == cap) { cap = cap ? cap * 2 : 8; char **nc = (char **)ar_alloc(pa, sizeof(char *) * (size_t)cap); if (n) memcpy(nc, cols, sizeof(char *) * (size_t)n); cols = nc; }
+            cols[n++] = ar_strndup(pa, o->f[f].k, strlen(o->f[f].k));
+        }
+    }
+    s->rec = NULL;
+    row_reset(c);
+    s->cols = cols; s->ncols = n;
+}
+
+static void ctx_free(ctx *c) {
+    for (int i = 0; i < c->nsrc; i++) {
+        source *s = &c->src[i];
+        ht_free(&s->ht);
+        for (size_t k = 0; k < s->nhist; k++) { free(s->hist[k]->key); free(s->hist[k]->payload); free(s->hist[k]); }
+        free(s->hist);
+    }
+    free(c->src);
+    for (int i = 0; i < c->nout; i++) free(c->oname[i]);
+    free(c->oexpr); free(c->oname);
+    for (group *g = c->ghead, *n; g; g = n) {
+        n = g->next;
+        for (int i = 0; i < c->naggs; i++) v_drop(&g->st[i].best);
+        free(g->k); free(g->recs); free(g->st); free(g);
+    }
+    free(c->gb);
+    free(c->aggs);
+    ht_free(&c->dist);
+    for (size_t i = 0; i < c->nrows; i++) {
+        for (int k = 0; k < c->nout; k++) v_drop(&c->rows[i].out[k]);
+        for (int k = 0; k < c->s->norder; k++) v_drop(&c->rows[i].keys[k]);
+        free(c->rows[i].out); free(c->rows[i].keys);
+    }
+    free(c->rows);
+    for (size_t i = 0; i < c->npend; i++) { free(c->pk_old[i]); free(c->pk_new[i]); free(c->pj[i]); free(c->pref[i]); }
+    free(c->pk_old); free(c->pk_new); free(c->pj); free(c->pref);
+}
+
+static int setup_sources(ctx *c, stmt *s) {
+    c->nsrc = s->nsrc;
+    if (s->nsrc > 31) { cerr(c, "too many tables in one statement (max 31)"); return -1; }
+    c->src = (source *)calloc((size_t)(s->nsrc ? s->nsrc : 1), sizeof(source));
+    if (!c->src) abort();
+    for (int i = 0; i < s->nsrc; i++) {
+        source *src = &c->src[i];
+        if (strlen(s->src[i].name) > ZCHG_STORE_TYPE_MAX) { cerr(c, "no such table: %s", s->src[i].name); return -1; }
+        snprintf(src->tname, sizeof src->tname, "%s", s->src[i].name);
+        src->alias = s->src[i].alias;
+        src->sc = find_schema(c->db, src->tname);
+        if (src->sc) snprintf(src->tname, sizeof src->tname, "%s", src->sc->name);
+        src->history = s->src[i].history;
+        src->left = s->src[i].left;
+        src->on = s->src[i].on;
+        if (src->history) {
+            zchg_store_frames(c->db->store, 0, src->tname, hist_cb, src);
+            if (src->nhist > 1) qsort(src->hist, src->nhist, sizeof(*src->hist), hist_cmp);
+        }
+    }
+    return 0;
+}
+
+static void sort_rows(ctx *c) {
+    /* stable merge sort over c->rows by order keys */
+    size_t n = c->nrows;
+    if (n < 2) return;
+    orow *tmp = (orow *)malloc(sizeof(orow) * n);
+    if (!tmp) abort();
+    for (size_t w = 1; w < n; w *= 2) {
+        for (size_t lo = 0; lo < n; lo += 2 * w) {
+            size_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
+            size_t a = lo, b = mid, o = lo;
+            while (a < mid && b < hi) {
+                int k = 0;
+                for (int j = 0; j < c->s->norder && !k; j++) {
+                    k = v_cmp(c->rows[a].keys[j], c->rows[b].keys[j]);
+                    if (c->s->order[j].desc) k = -k;
+                }
+                tmp[o++] = k <= 0 ? c->rows[a++] : c->rows[b++];
+            }
+            while (a < mid) tmp[o++] = c->rows[a++];
+            while (b < hi) tmp[o++] = c->rows[b++];
+        }
+        memcpy(c->rows, tmp, sizeof(orow) * n);
+    }
+    free(tmp);
+}
+
+static long long const_int(ctx *c, expr *e, long long dflt) {
+    if (!e) return dflt;
+    if (refmask(e)) { cerr(c, "LIMIT/OFFSET must be constant"); return dflt; }
+    val v = eval(c, e);
+    return v.t == T_NULL ? dflt : (long long)v_num(v);
+}
+
+/* ============================================================================
+ * SELECT
+ * ============================================================================ */
+
+static int exec_select(hdgl_db *db, stmt *s, arena *pa, hdgl_callback cb, void *user, char **err) {
+    ctx C; memset(&C, 0, sizeof C);
+    ctx *c = &C;
+    arena row = {0};
+    c->db = db; c->s = s; c->ar = &row; c->cb = cb; c->user = user; c->mode = S_SELECT;
+    if (setup_sources(c, s) == 0) {
+        /* output columns */
+        int ocap = 0;
+        for (int i = 0; i < s->ncols && !c->err; i++) {
+            rcol *rc = &s->cols[i];
+            if (!rc->star) {
+                const char *nm = rc->alias ? rc->alias : (rc->e->op == X_COL ? rc->e->col : rc->text);
+                add_out(c, rc->e, nm, &ocap);
+                continue;
+            }
+            if (c->nsrc == 0) { cerr(c, "no tables specified"); break; }
+            int any = 0;
+            for (int k = 0; k < c->nsrc; k++) {
+                source *src = &c->src[k];
+                if (rc->star_tbl && strcasecmp(rc->star_tbl, src->alias ? src->alias : src->tname) && strcasecmp(rc->star_tbl, src->tname)) continue;
+                any = 1;
+                if (src->sc) {
+                    for (int j = 0; j < src->sc->ndefs; j++) {
+                        expr *e = (expr *)ar_zalloc(pa, sizeof(expr));
+                        e->op = X_COL; e->src = k; e->spec = SP_NONE; e->aggi = -1; e->col = src->sc->defs[j].name;
+                        add_out(c, e, e->col, &ocap);
+                    }
+                } else {
+                    discover_cols(c, k, pa);
+                    for (int j = 0; j < src->ncols; j++) {
+                        expr *e = (expr *)ar_zalloc(pa, sizeof(expr));
+                        e->op = X_COL; e->src = k; e->spec = SP_NONE; e->aggi = -1; e->col = src->cols[j];
+                        add_out(c, e, e->col, &ocap);
+                    }
+                }
+            }
+            if (!any) cerr(c, "no such table: %s", rc->star_tbl);
+        }
+        /* resolve */
+        for (int i = 0; i < c->nout && !c->err; i++) resolve(c, c->oexpr[i], 1);
+        for (int i = 0; i < c->nsrc && !c->err; i++) resolve(c, c->src[i].on, 0);
+        if (!c->err) resolve(c, s->where, 0);
+        for (int i = 0; i < s->ngroup && !c->err; i++) resolve(c, s->group[i], 0);
+        if (!c->err) resolve(c, s->having, 1);
+        for (int i = 0; i < s->norder && !c->err; i++) {
+            ordt *o = &s->order[i];
+            if (o->e->op == X_LIT && o->e->lit.t == T_INT) {
+                if (o->e->lit.i < 1 || o->e->lit.i > c->nout) { cerr(c, "ORDER BY term out of range"); break; }
+                o->outcol = (int)o->e->lit.i - 1; continue;
+            }
+            if (o->e->op == X_COL && !o->e->tbl) {
+                for (int k = 0; k < s->ncols; k++) if (s->cols[k].alias && !strcasecmp(s->cols[k].alias, o->e->col)) {
+                    /* map alias to output index */
+                    for (int q = 0; q < c->nout; q++) if (!strcasecmp(c->oname[q], o->e->col)) { o->outcol = q; break; }
+                    break;
+                }
+                if (o->outcol >= 0) continue;
+            }
+            resolve(c, o->e, 1);
+        }
+        c->grouped = s->ngroup > 0 || c->naggs > 0;
+        /* SQLite-like default order: GROUP BY output sorted by the group terms,
+           plain scans in rowid order */
+        if (s->ngroup && !s->norder) {
+            s->order = (ordt *)ar_alloc(pa, sizeof(ordt) * (size_t)s->ngroup);
+            for (int i = 0; i < s->ngroup; i++) { s->order[i].e = s->group[i]; s->order[i].desc = 0; s->order[i].outcol = -1; }
+            s->norder = s->ngroup;
+        }
+        c->presort = !c->grouped && !s->norder;
+        if (s->having && !c->grouped) cerr(c, "a GROUP BY clause is required before HAVING");
+        c->limit = const_int(c, s->limit, -1);
+        c->offset = const_int(c, s->offset, 0);
+        if (c->offset < 0) c->offset = 0;
+        /* plan + build hashes */
+        if (!c->err) {
+            for (int i = 0; i < c->nsrc; i++) {
+                unsigned allowed = (1u << i) - 1;
+                plan_source(c, i, i == 0 ? s->where : c->src[i].on, allowed);
+                if (c->src[i].mode == M_HASH) build_hash(c, i);
+            }
+        }
+        if (!c->err) {
+            if (c->grouped && (s->norder || s->distinct)) c->limit = c->limit; /* applied at emit */
+            long long lim = c->limit;
+            long long off = c->offset;
+            if (c->grouped || s->norder) { c->limit = -1; c->offset = 0; }
+            if (c->nsrc == 0) { row_reset(c); row_done(c); }
+            else if (c->limit != 0) run_level(c, 0);
+            if (c->grouped && !c->err && !c->aborted) {
+                if (!c->ghead && s->ngroup == 0) {
+                    for (int i = 0; i < c->nsrc; i++) c->src[i].rec = NULL;
+                    group_find(c, "", 0);
+                }
+                if (!s->norder) { c->limit = lim; c->offset = off; }
+                for (group *g = c->ghead; g && !c->err; g = g->next) {
+                    row_reset(c);
+                    for (int i = 0; i < c->nsrc; i++) { c->src[i].rec = g->recs[i]; c->src[i].prec = NULL; }
+                    c->g = g;
+                    if (s->having) { val h = eval(c, s->having); if (!v_truthy(h)) continue; }
+                    if (produce(c)) break;
+                }
+                c->g = NULL;
+            }
+            if (s->norder && !c->err && !c->aborted) {
+                sort_rows(c);
+                c->limit = lim; c->offset = off; c->emitted = 0;
+                for (size_t i = 0; i < c->nrows; i++) { row_reset(c); if (emit_vals(c, c->rows[i].out)) break; }
+            }
+        }
+    }
+    int rc = HDGL_OK;
+    if (c->err) { if (err) *err = c->err; else free(c->err); c->err = NULL; rc = HDGL_ERROR; }
+    else if (c->aborted) rc = HDGL_ABORT;
+    ctx_free(c);
+    ar_free(&row);
+    return rc;
+}
+
+/* ============================================================================
+ * Writes: INSERT / UPDATE / DELETE / CREATE / DROP
+ * ============================================================================ */
+
+/* text form of a primary key value */
+static char *pk_text(val v) {
+    char tmp[64];
+    if (v.t == T_INT) snprintf(tmp, sizeof tmp, "%lld", v.i);
+    else if (v.t == T_REAL) { if (v.r == floor(v.r) && fabs(v.r) < 9e18) snprintf(tmp, sizeof tmp, "%lld", (long long)v.r); else snprintf(tmp, sizeof tmp, "%.17g", v.r); }
+    else if (v.t == T_TEXT) { char *p = (char *)malloc(v.n + 1); if (!p) abort(); memcpy(p, v.s, v.n); p[v.n] = '\0'; return p; }
+    else return NULL;
+    return xstrdup(tmp);
+}
+static char *make_key(const char *table, const char *pk) {
+    size_t a = strlen(table), b = strlen(pk);
+    char *k = (char *)malloc(a + b + 2);
+    if (!k) abort();
+    memcpy(k, table, a); k[a] = '/'; memcpy(k + a + 1, pk, b + 1);
+    return k;
+}
+static void ref_hex(const char *reft, const char *pk, char out[17]) {
+    char *k = make_key(reft, pk);
+    snprintf(out, 17, "%016llx", (unsigned long long)zchg_store_phi_addr(k));
+    free(k);
+}
+
+/* column affinity from the declared type, SQLite-style */
+static val affinity(arena *a, const char *type, val v) {
+    if (!type || !*type || v.t == T_NULL) return v;
+    char up[64]; size_t n = strlen(type); if (n > 63) n = 63;
+    for (size_t i = 0; i < n; i++) up[i] = (char)toupper((unsigned char)type[i]);
+    up[n] = '\0';
+    long long i; double d;
+    if (strstr(up, "INT")) {
+        if (v.t == T_TEXT) { int k = text_num(v.s, v.n, &i, &d); if (k == 1) return v_int(i); if (k == 2) return d == floor(d) && fabs(d) < 9e18 ? v_int((long long)d) : v_real(d); }
+        if (v.t == T_REAL && v.r == floor(v.r) && fabs(v.r) < 9e18) return v_int((long long)v.r);
+        return v;
+    }
+    if (strstr(up, "CHAR") || strstr(up, "CLOB") || strstr(up, "TEXT")) {
+        if (v.t != T_TEXT) { size_t l; const char *s = v_str(a, v, &l); return v_text(s, l); }
+        return v;
+    }
+    if (strstr(up, "BLOB")) return v;
+    if (strstr(up, "REAL") || strstr(up, "FLOA") || strstr(up, "DOUB")) {
+        if (v.t == T_TEXT) { if (text_num(v.s, v.n, &i, &d)) return v_real(d); return v; }
+        if (v.t == T_INT) return v_real((double)v.i);
+        return v;
+    }
+    /* NUMERIC */
+    if (v.t == T_TEXT) { int k = text_num(v.s, v.n, &i, &d); if (k == 1) return v_int(i); if (k == 2) return v_real(d); }
+    return v;
+}
+
+typedef struct { long long mx; int any; } rowid_scan;
+static void rowid_cb(zchg_store_record_t *r, void *u) {
+    rowid_scan *rs = (rowid_scan *)u;
+    if (!r->key) return;
+    const char *sl = strchr(r->key, '/');
+    if (!sl) return;
+    long long i; double d;
+    if (text_num(sl + 1, strlen(sl + 1), &i, &d) == 1) { if (!rs->any || i > rs->mx) rs->mx = i; rs->any = 1; }
+}
+static long long next_rowid(hdgl_db *db, schema *sc) {
+    if (!sc->rowid_known) {
+        rowid_scan rs = { 0, 0 };
+        zchg_store_scan_type(db->store, sc->name, rowid_cb, &rs);
+        sc->next_rowid = rs.any ? rs.mx + 1 : 1;
+        sc->rowid_known = 1;
+    }
+    return sc->next_rowid++;
+}
+static void bump_rowid(schema *sc, const char *pk) {
+    long long i; double d;
+    if (sc->rowid_known && text_num(pk, strlen(pk), &i, &d) == 1 && i >= sc->next_rowid) sc->next_rowid = i + 1;
+}
+
+/* serialize column values in schema order, then any extras */
+static char *row_json(schema *sc, val *vals, int *has, jobj *extra) {
+    sbuf b = {0};
+    sb_putn(&b, "{", 1);
+    int first = 1;
+    for (int i = 0; i < sc->ndefs; i++) {
+        if (!has[i]) continue;
+        if (!first) sb_putn(&b, ",", 1);
+        first = 0;
+        json_put_str(&b, sc->defs[i].name, strlen(sc->defs[i].name));
+        sb_putn(&b, ":", 1);
+        json_put_val(&b, vals[i]);
+    }
+    if (extra) for (int f = 0; f < extra->n; f++) {
+        if (col_index(sc, extra->f[f].k) >= 0) continue;
+        if (!first) sb_putn(&b, ",", 1);
+        first = 0;
+        json_put_str(&b, extra->f[f].k, strlen(extra->f[f].k));
+        sb_putn(&b, ":", 1);
+        json_put_val(&b, extra->f[f].v);
+    }
+    sb_putn(&b, "}", 1);
+    return b.s;
+}
+
+static int put_row(hdgl_db *db, schema *sc, const char *key, const char *json, const char *ref) {
+    int rc = zchg_store_put(db->store, key, sc->name, ref, json, strlen(json));
+    return rc;
+}
+
+static int exec_insert(hdgl_db *db, stmt *s, char **err) {
+    schema *sc = find_schema(db, s->table);
+    char msg[256];
+    if (!sc) { snprintf(msg, sizeof msg, "no such table: %s", s->table); *err = xstrdup(msg); return HDGL_ERROR; }
+    int nc = s->nicols ? s->nicols : sc->ndefs;
+    int *map = (int *)malloc(sizeof(int) * (size_t)(nc ? nc : 1));
+    if (!map) abort();
+    for (int i = 0; i < nc; i++) {
+        map[i] = s->nicols ? col_index(sc, s->icols[i]) : i;
+        if (map[i] < 0) { snprintf(msg, sizeof msg, "table %s has no column named %s", sc->name, s->icols[i]); *err = xstrdup(msg); free(map); return HDGL_ERROR; }
+    }
+    ctx C; memset(&C, 0, sizeof C);
+    arena row = {0};
+    C.db = db; C.ar = &row;
+    int n = s->nrows;
+    char **keys = (char **)calloc((size_t)(n ? n : 1), sizeof(char *));
+    char **jsons = (char **)calloc((size_t)(n ? n : 1), sizeof(char *));
+    char **refs = (char **)calloc((size_t)(n ? n : 1), sizeof(char *));
+    char **pks = (char **)calloc((size_t)(n ? n : 1), sizeof(char *));
+    val *vals = (val *)malloc(sizeof(val) * (size_t)(sc->ndefs ? sc->ndefs : 1));
+    int *has = (int *)malloc(sizeof(int) * (size_t)(sc->ndefs ? sc->ndefs : 1));
+    if (!keys || !jsons || !refs || !pks || !vals || !has) abort();
+    int rc = HDGL_OK;
+    long long saved_rowid = sc->next_rowid; int saved_known = sc->rowid_known;
+    for (int r = 0; r < n && rc == HDGL_OK; r++) {
+        int cnt = 0; while (s->rows[r][cnt]) cnt++;
+        if (cnt != nc) { snprintf(msg, sizeof msg, "%d values for %d columns", cnt, nc); *err = xstrdup(msg); rc = HDGL_ERROR; break; }
+        row_reset(&C);
+        for (int i = 0; i < sc->ndefs; i++) { vals[i] = v_null(); has[i] = 0; }
+        for (int i = 0; i < nc; i++) {
+            if (refmask(s->rows[r][i])) { *err = xstrdup("column references are not allowed in VALUES"); rc = HDGL_ERROR; break; }
+            if (resolve(&C, s->rows[r][i], 0) || (vals[map[i]] = eval(&C, s->rows[r][i]), C.err)) { *err = C.err; C.err = NULL; rc = HDGL_ERROR; break; }
+            vals[map[i]] = affinity(&row, sc->defs[map[i]].type, vals[map[i]]);
+            has[map[i]] = 1;
+        }
+        if (rc) break;
+        for (int i = 0; i < sc->ndefs; i++) {
+            if (!has[i] && sc->defs[i].has_def) { vals[i] = affinity(&row, sc->defs[i].type, sc->defs[i].def); has[i] = 1; }
+        }
+        /* key */
+        char *pk = NULL;
+        if (sc->key >= 0 && has[sc->key] && vals[sc->key].t != T_NULL) pk = pk_text(vals[sc->key]);
+        else {
+            long long id = next_rowid(db, sc);
+            char tmp[32]; snprintf(tmp, sizeof tmp, "%lld", id);
+            pk = xstrdup(tmp);
+            if (sc->key >= 0) { vals[sc->key] = v_int(id); has[sc->key] = 1; }
+        }
+        for (int i = 0; i < sc->ndefs; i++) {
+            if (sc->defs[i].notnull && (!has[i] || vals[i].t == T_NULL)) {
+                snprintf(msg, sizeof msg, "NOT NULL constraint failed: %s.%s", sc->name, sc->defs[i].name);
+                *err = xstrdup(msg); rc = HDGL_ERROR; break;
+            }
+        }
+        if (rc) { free(pk); break; }
+        if (strlen(pk) + strlen(sc->name) + 1 > ZCHG_STORE_KEY_MAX) { *err = xstrdup("primary key too long"); free(pk); rc = HDGL_ERROR; break; }
+        pks[r] = pk;
+        keys[r] = make_key(sc->name, pk);
+        if (sc->ref >= 0 && has[sc->ref] && vals[sc->ref].t != T_NULL) {
+            char *rp = pk_text(vals[sc->ref]);
+            refs[r] = (char *)malloc(17); if (!refs[r]) abort();
+            ref_hex(sc->defs[sc->ref].reft, rp, refs[r]);
+            free(rp);
+        }
+        jsons[r] = row_json(sc, vals, has, NULL);
+    }
+    /* conflicts: check every row before writing any */
+    if (rc == HDGL_OK && s->conflict != 1) {
+        for (int r = 0; r < n; r++) {
+            int dup = zchg_store_get(db->store, keys[r]) != NULL;
+            for (int q = 0; q < r && !dup; q++) if (keys[q] && !strcmp(keys[q], keys[r])) dup = 1;
+            if (dup) {
+                if (s->conflict == 2) { free(keys[r]); keys[r] = NULL; continue; }
+                snprintf(msg, sizeof msg, "UNIQUE constraint failed: %s.%s", sc->name, sc->key >= 0 ? sc->defs[sc->key].name : "rowid");
+                *err = xstrdup(msg); rc = HDGL_ERROR; break;
+            }
+        }
+    }
+    db->changes = 0;
+    if (rc == HDGL_OK) {
+        for (int r = 0; r < n; r++) {
+            if (!keys[r]) continue;
+            int prc = put_row(db, sc, keys[r], jsons[r], refs[r]);
+            if (prc != ZCHG_OK) { snprintf(msg, sizeof msg, "store write failed (%d)", prc); *err = xstrdup(msg); rc = HDGL_ERROR; break; }
+            bump_rowid(sc, pks[r]);
+            db->changes++;
+        }
+    } else { sc->next_rowid = saved_rowid; sc->rowid_known = saved_known; }
+    for (int r = 0; r < n; r++) { free(keys[r]); free(jsons[r]); free(refs[r]); free(pks[r]); }
+    free(keys); free(jsons); free(refs); free(pks); free(vals); free(has); free(map);
+    free(C.err);
+    ar_free(&row);
+    return rc;
+}
+
+static int update_row(ctx *c) {
+    source *s = &c->src[0];
+    zchg_store_record_t *r = s->rec;
+    schema *sc = s->sc;
+    if (!r->key) { cerr(c, "row %016llx was written by v0.2 without its key; update it with the C API", (unsigned long long)r->phi_addr); return 1; }
+    val *vals = (val *)ar_alloc(c->ar, sizeof(val) * (size_t)(sc->ndefs ? sc->ndefs : 1));
+    int *has = (int *)ar_alloc(c->ar, sizeof(int) * (size_t)(sc->ndefs ? sc->ndefs : 1));
+    jobj *o = src_obj(c, s);
+    for (int i = 0; i < sc->ndefs; i++) {
+        jfield *f = jobj_find(o, sc->defs[i].name);
+        vals[i] = f ? f->v : v_null(); has[i] = f != NULL;
+    }
+    val *nv = (val *)ar_alloc(c->ar, sizeof(val) * (size_t)c->s->nset);
+    for (int k = 0; k < c->s->nset; k++) nv[k] = eval(c, c->s->setv[k]);
+    if (c->err) return 1;
+    for (int k = 0; k < c->s->nset; k++) {
+        int ci = col_index(sc, c->s->setc[k]);
+        vals[ci] = affinity(c->ar, sc->defs[ci].type, nv[k]); has[ci] = 1;
+    }
+    for (int i = 0; i < sc->ndefs; i++)
+        if (sc->defs[i].notnull && (!has[i] || vals[i].t == T_NULL)) { cerr(c, "NOT NULL constraint failed: %s.%s", sc->name, sc->defs[i].name); return 1; }
+    char *newk = NULL;
+    if (sc->key >= 0) {
+        if (vals[sc->key].t == T_NULL) { cerr(c, "NOT NULL constraint failed: %s.%s", sc->name, sc->defs[sc->key].name); return 1; }
+        char *pk = pk_text(vals[sc->key]);
+        newk = make_key(sc->name, pk);
+        free(pk);
+    }
+    char ref[17]; int hasref = 0;
+    if (sc->ref >= 0 && has[sc->ref] && vals[sc->ref].t != T_NULL) {
+        char *rp = pk_text(vals[sc->ref]);
+        ref_hex(sc->defs[sc->ref].reft, rp, ref); hasref = 1;
+        free(rp);
+    }
+    char *json = row_json(sc, vals, has, o);
+    pend_push(c, r->key, newk ? newk : r->key, json, hasref ? ref : NULL);
+    free(newk);
+    return 0;
+}
+
+static int exec_update_delete(hdgl_db *db, stmt *s, char **err) {
+    ctx C; memset(&C, 0, sizeof C);
+    ctx *c = &C;
+    arena row = {0};
+    srcdef one; memset(&one, 0, sizeof one);
+    one.name = s->table;
+    stmt sel = *s;
+    sel.src = &one; sel.nsrc = 1;
+    c->db = db; c->s = &sel; c->ar = &row; c->mode = s->kind;
+    db->changes = 0;
+    int rc = HDGL_OK;
+    schema *sc = find_schema(db, s->table);
+    if (!sc) cerr(c, "no such table: %s", s->table);
+    if (!c->err) setup_sources(c, &sel);
+    if (!c->err && s->kind == S_UPDATE) {
+        for (int k = 0; k < s->nset; k++) {
+            if (col_index(sc, s->setc[k]) < 0) { cerr(c, "no such column: %s", s->setc[k]); break; }
+            resolve(c, s->setv[k], 0);
+        }
+    }
+    if (!c->err) resolve(c, s->where, 0);
+    if (!c->err) {
+        c->limit = -1;
+        plan_source(c, 0, s->where, 0);
+        run_level(c, 0);
+    }
+    if (!c->err && s->kind == S_UPDATE) {
+        /* key changes must not land on another live row (or on each other) */
+        for (size_t i = 0; i < c->npend && !c->err; i++) {
+            if (!strcmp(c->pk_old[i], c->pk_new[i])) continue;
+            int clash = 0;
+            zchg_store_record_t *hit = zchg_store_get(db->store, c->pk_new[i]);
+            if (hit) {
+                clash = 1;
+                for (size_t q = 0; q < c->npend; q++) if (!strcmp(c->pk_old[q], c->pk_new[i]) && strcmp(c->pk_new[q], c->pk_old[q])) clash = 0;
+            }
+            for (size_t q = 0; q < i && !clash; q++) if (!strcmp(c->pk_new[q], c->pk_new[i])) clash = 1;
+            if (clash) cerr(c, "UNIQUE constraint failed: %s.%s", sc->name, sc->defs[sc->key].name);
+        }
+    }
+    if (!c->err) {
+        for (size_t i = 0; i < c->npend; i++) {
+            int prc;
+            if (s->kind == S_DELETE) prc = zchg_store_delete(db->store, c->pk_old[i]);
+            else {
+                if (strcmp(c->pk_old[i], c->pk_new[i])) {
+                    zchg_store_record_t *still = zchg_store_get(db->store, c->pk_old[i]);
+                    int reused = 0;
+                    for (size_t q = 0; q < i; q++) if (!strcmp(c->pk_new[q], c->pk_old[i])) reused = 1;
+                    if (still && !reused) zchg_store_delete(db->store, c->pk_old[i]);
+                    const char *sl = strchr(c->pk_new[i], '/');
+                    if (sl) bump_rowid(sc, sl + 1);
+                }
+                prc = put_row(db, sc, c->pk_new[i], c->pj[i], c->pref[i]);
+            }
+            if (prc != ZCHG_OK) { cerr(c, "store write failed (%d)", prc); break; }
+            db->changes++;
+        }
+    }
+    if (c->err) { *err = c->err; c->err = NULL; rc = HDGL_ERROR; }
+    ctx_free(c);
+    ar_free(&row);
+    return rc;
+}
+
+static int exec_create(hdgl_db *db, stmt *s, char **err) {
+    char msg[256];
+    if (find_schema(db, s->table)) {
+        if (s->ifne) return HDGL_OK;
+        snprintf(msg, sizeof msg, "table %s already exists", s->table); *err = xstrdup(msg); return HDGL_ERROR;
+    }
+    size_t len = (size_t)(s->sql_end - s->sql_start);
+    char *sql = (char *)malloc(len + 1);
+    if (!sql) abort();
+    memcpy(sql, s->sql_start, len); sql[len] = '\0';
+    while (len && (isspace((unsigned char)sql[len - 1]) || sql[len - 1] == ';')) sql[--len] = '\0';
+    schema *sc = schema_from_sql(sql, err);
+    if (!sc) { free(sql); return HDGL_ERROR; }
+    if (sc->ref >= 0 && strcasecmp(sc->defs[sc->ref].reft, sc->name) && !find_schema(db, sc->defs[sc->ref].reft)) {
+        /* SQLite allows forward references; so do we */
+    }
+    sbuf b = {0};
+    sb_puts(&b, "{\"name\":"); json_put_str(&b, sc->name, strlen(sc->name));
+    sb_puts(&b, ",\"sql\":"); json_put_str(&b, sql, len);
+    sb_puts(&b, "}");
+    char *key = make_key(SCHEMA_TYPE, sc->name);
+    int prc = zchg_store_put(db->store, key, SCHEMA_TYPE, NULL, b.s, b.n);
+    free(key); free(b.s); free(sql);
+    if (prc != ZCHG_OK) { free_schema(sc); *err = xstrdup("store write failed"); return HDGL_ERROR; }
+    sc->next = db->schemas; db->schemas = sc;
+    return HDGL_OK;
+}
+
+typedef struct { char **k; size_t n, cap; int legacy; } keylist;
+static void keys_cb(zchg_store_record_t *r, void *u) {
+    keylist *kl = (keylist *)u;
+    if (!r->key) { kl->legacy++; return; }
+    if (kl->n == kl->cap) { kl->cap = kl->cap ? kl->cap * 2 : 64; kl->k = (char **)realloc(kl->k, sizeof(char *) * kl->cap); if (!kl->k) abort(); }
+    kl->k[kl->n++] = xstrdup(r->key);
+}
+
+static int exec_drop(hdgl_db *db, stmt *s, char **err) {
+    char msg[256];
+    schema *sc = find_schema(db, s->table);
+    if (!sc) {
+        if (s->ifne) return HDGL_OK;
+        snprintf(msg, sizeof msg, "no such table: %s", s->table); *err = xstrdup(msg); return HDGL_ERROR;
+    }
+    keylist kl = { 0 };
+    zchg_store_scan_type(db->store, sc->name, keys_cb, &kl);
+    for (size_t i = 0; i < kl.n; i++) { zchg_store_delete(db->store, kl.k[i]); free(kl.k[i]); }
+    free(kl.k);
+    char *key = make_key(SCHEMA_TYPE, sc->name);
+    zchg_store_delete(db->store, key);
+    free(key);
+    for (schema **pp = &db->schemas; *pp; pp = &(*pp)->next) if (*pp == sc) { *pp = sc->next; break; }
+    free_schema(sc);
+    db->changes = (int)kl.n;
+    return HDGL_OK;
+}
+
+/* ============================================================================
+ * hdgl_exec
+ * ============================================================================ */
+
+int hdgl_exec(hdgl_db *db, const char *sql, hdgl_callback cb, void *user, char **errmsg) {
+    if (errmsg) *errmsg = NULL;
+    if (!db || !sql) return HDGL_ERROR;
+    tok *t; int n;
+    char *err = NULL;
+    if (tokenize(sql, strlen(sql), &t, &n, &err)) { if (errmsg) *errmsg = err; else free(err); return HDGL_ERROR; }
+    int i = 0, rc = HDGL_OK;
+    while (rc == HDGL_OK) {
+        while (i < n && is_op(&t[i], ";")) i++;
+        if (i >= n) break;
+        arena pa = {0};
+        parser p = { t, i, n, &pa, NULL, sql };
+        stmt s;
+        p_stmt(&p, &s);
+        if (p.err) { err = p.err; rc = HDGL_ERROR; ar_free(&pa); break; }
+        i = p.i;
+        switch (s.kind) {
+        case S_SELECT: rc = exec_select(db, &s, &pa, cb, user, &err); break;
+        case S_INSERT: zchg_store_batch_begin(db->store); rc = exec_insert(db, &s, &err); zchg_store_batch_end(db->store); break;
+        case S_UPDATE: case S_DELETE: zchg_store_batch_begin(db->store); rc = exec_update_delete(db, &s, &err); zchg_store_batch_end(db->store); break;
+        case S_CREATE: rc = exec_create(db, &s, &err); break;
+        case S_DROP: zchg_store_batch_begin(db->store); rc = exec_drop(db, &s, &err); zchg_store_batch_end(db->store); break;
+        case S_BEGIN: break;
+        case S_COMMIT: zchg_store_flush(db->store); break;
+        case S_ROLLBACK: err = xstrdup("ROLLBACK is not supported: frames are appended as they are written"); rc = HDGL_ERROR; break;
+        }
+        ar_free(&pa);
+    }
+    free(t);
+    if (rc == HDGL_ABORT && !err) err = xstrdup("query aborted by callback");
+    if (errmsg) *errmsg = err; else free(err);
+    return rc;
+}

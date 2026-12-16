@@ -4,7 +4,7 @@
  * ZCHG frame format: 52-byte header + payload
  * - Version + Type + Strand ID + Reserved
  * - Authority endpoint + Source IP + Payload length + Timestamp
- * - HMAC-SHA256 signature (20 bytes in header + validation)
+ * - phi-mix signature (20 bytes in header + validation), see hdgl_phimix.h
  * - Binary encoding for performance (83% reduction vs JSON)
  */
 
@@ -12,6 +12,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <arpa/inet.h>
 
 /* ============================================================================
@@ -106,69 +107,37 @@ void zchg_frame_free(zchg_frame_pool_t *pool, zchg_frame_t *frame) {
 }
 
 /* ============================================================================
- * HMAC Signing & Verification (SHA256)
- * ============================================================================ */
+ * Signing & verification with the lattice's phi-mix (v0.3)
+ * ============================================================================
+ * v0.3 drops OpenSSL. The 20-byte signature is hdgl_phimix2 over the header
+ * (up to the signature field) and the payload, keyed by the cluster secret:
+ * the same keyed mix ZCHG-hole uses (include/hdgl_phimix.h). Plainly: a
+ * digital checksum keyed by a shared secret, built from the HDGL substrate's
+ * own operators, not a cryptographic hash. */
 
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-#endif
-
-#include <openssl/hmac.h>
-#include <openssl/sha.h>
+#include "hdgl_phimix.h"
 
 int zchg_hmac_sign_frame(zchg_frame_t *frame, const char *secret, size_t secret_len) {
     if (!frame || !secret || secret_len == 0) return -1;
-
-    /* Create HMAC over header (minus signature) + payload */
-    HMAC_CTX *ctx = HMAC_CTX_new();
-    if (!ctx) return -1;
-
-    uint8_t digest[EVP_MAX_MD_SIZE];
-    unsigned int digest_len = 0;
-
-    HMAC_Init_ex(ctx, (unsigned char *)secret, secret_len, EVP_sha256(), NULL);
-
-    /* Hash header fields (skip HMAC field itself) */
-    HMAC_Update(ctx, (unsigned char *)&frame->header,
-                offsetof(zchg_frame_header_t, hmac));
-
-    /* Hash payload */
-    if (frame->payload && frame->payload_len > 0) {
-        HMAC_Update(ctx, frame->payload, frame->payload_len);
-    }
-
-    HMAC_Final(ctx, digest, &digest_len);
-    HMAC_CTX_free(ctx);
-
-    /* Copy digest to frame (20 bytes in reserved space) */
-    if (digest_len > 20) digest_len = 20;
-    memcpy(frame->header.hmac, digest, digest_len);
-
+    uint8_t digest[20];
+    hdgl_phimix2(secret, secret_len, &frame->header, offsetof(zchg_frame_header_t, hmac),
+                 frame->payload, (frame->payload && frame->payload_len > 0) ? frame->payload_len : 0,
+                 digest, sizeof digest);
+    memcpy(frame->header.hmac, digest, sizeof digest);
     return 0;
 }
 
 int zchg_hmac_verify_frame(zchg_frame_t *frame, const char *secret, size_t secret_len) {
     if (!frame || !secret || secret_len == 0) return -1;
-
-    uint8_t expected_hmac[20];
-    memcpy(expected_hmac, frame->header.hmac, 20);
-
-    /* Re-sign to get expected HMAC */
-    zchg_frame_t test_frame = *frame;
-    memset(test_frame.header.hmac, 0, 20);
-
-    if (zchg_hmac_sign_frame(&test_frame, secret, secret_len) != 0) {
-        return -1;
-    }
-
-    /* Compare */
-    return (memcmp(expected_hmac, test_frame.header.hmac, 20) == 0) ? 0 : -1;
+    uint8_t expected[20];
+    memcpy(expected, frame->header.hmac, 20);
+    zchg_frame_t t = *frame;
+    memset(t.header.hmac, 0, 20);
+    if (zchg_hmac_sign_frame(&t, secret, secret_len) != 0) return -1;
+    uint8_t diff = 0;
+    for (int i = 0; i < 20; i++) diff |= (uint8_t)(expected[i] ^ t.header.hmac[i]);
+    return diff == 0 ? 0 : -1;
 }
-
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 /* ============================================================================
  * Timestamp Validation (Replay Protection)

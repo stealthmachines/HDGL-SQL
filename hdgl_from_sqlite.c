@@ -140,7 +140,7 @@ int main(int argc, char **argv) {
             "  table          — table name to migrate\n"
             "  key_col        — column whose value is used as the HDGL-SQL record key\n"
             "  hdgl_store_dir — output directory for HDGL-SQL binary strand files\n"
-            "  secret         — HMAC signing secret (default: hdgl-migrate-secret)\n"
+            "  secret         — signing secret (default: hdgl-migrate-secret)\n"
             "  strand_count   — number of strand files (default: 8, max: 256, must be power of 2)\n\n"
             "Example:\n"
             "  %s frontierland_mega.hdgl hdgl_lattice phi_addr ./hdgl_store mykey 8\n",

@@ -1,4 +1,4 @@
-# HDGL-SQL v1 — Strand-Native Persistent Store
+# HDGL-SQL v0.3 — Strand-Native Persistent Store + SQL layer
 #
 # Targets:
 #   make             - build static library (libhdglsql.a)
@@ -9,17 +9,23 @@
 
 CC        = gcc
 CFLAGS    = -Wall -Wextra -O3 -march=native -std=c11 -fPIC
-LDFLAGS   = -lm -lcrypto
+LDFLAGS   = -lm
 
 SRCDIR    = src
 INCDIR    = include
 OBJDIR    = obj
 
-SOURCES   = $(SRCDIR)/zchg_frame.c \
+SOURCES   = $(SRCDIR)/hdgl_substrate.c \
+            $(SRCDIR)/hdgl_phimix.c \
+            $(SRCDIR)/zchg_frame.c \
             $(SRCDIR)/zchg_lattice.c \
-            $(SRCDIR)/zchg_store.c
+            $(SRCDIR)/zchg_store.c \
+            $(SRCDIR)/hdgl_sql.c
 
 HEADERS   = $(INCDIR)/zchg_core.h \
+            $(INCDIR)/hdgl_substrate.h \
+            $(INCDIR)/hdgl_phimix.h \
+            $(INCDIR)/hdgl_sql.h \
             $(INCDIR)/zchg_lattice.h \
             $(INCDIR)/zchg_store.h
 
@@ -41,7 +47,7 @@ MIGRATE_BIN      = hdgl_from_sqlite
 MIGRATE_BACK_SRC = hdgl_to_sqlite.c
 MIGRATE_BACK_BIN = hdgl_to_sqlite
 
-.PHONY: all shared test bench bench-sqlite migrate migrate-back clean help
+.PHONY: all shared test test-sql shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
 
 all: $(OBJDIR) $(LIB_STATIC)
 	@echo "Built: $(LIB_STATIC)"
@@ -84,12 +90,37 @@ $(TEST_SRC):
 	@printf '#define _POSIX_C_SOURCE 200809L\n#include "zchg_store.h"\n#include <stdio.h>\n#include <string.h>\n#include <stdlib.h>\nint main(void) {\n    zchg_store_t s;\n    system("rm -rf /tmp/hdglsql_smoke");\n    if (zchg_store_open(&s, "/tmp/hdglsql_smoke", "test-secret", 11) != 0) return 1;\n    const char *json = "{\\"x\\":1}";\n    if (zchg_store_put(&s, "k:1", "t", NULL, json, strlen(json)) != 0) return 1;\n    zchg_store_record_t *r = zchg_store_get(&s, "k:1");\n    if (!r || strcmp(r->payload, json) != 0) return 1;\n    zchg_store_flush(&s); zchg_store_close(&s);\n    system("rm -rf /tmp/hdglsql_smoke");\n    system("rm -rf /tmp/hdglsql_smoke64");\n    if (zchg_store_open_ex(&s, "/tmp/hdglsql_smoke64", "test-secret", 11, 64, 8192, 0, 1) != 0) return 1;\n    for (int i = 0; i < 200; i++) { char k[32]; snprintf(k, sizeof(k), "key:%%d", i); if (zchg_store_put(&s, k, "t", NULL, "{\\"n\\":1}", 7) != 0) return 1; }\n    if (s.strand_count != 64) return 1;\n    if (s.index_used != 200) return 1;\n    zchg_store_flush(&s); zchg_store_close(&s);\n    system("rm -rf /tmp/hdglsql_smoke64");\n    system("rm -rf /tmp/hdglsql_shard1");\n    uint32_t sh = zchg_store_shard_of("k:1", 2);\n    uint32_t other = 1 - sh;\n    if (zchg_store_open_ex(&s, "/tmp/hdglsql_shard1", "sec", 3, 8, 0, other, 2) != 0) return 1;\n    if (zchg_store_put(&s, "k:1", "t", NULL, "{\\"a\\":1}", 7) != ZCHG_ERR_WRONG_SHARD) return 1;\n    zchg_store_close(&s);\n    system("rm -rf /tmp/hdglsql_shard1");\n    return 0;\n}\n' > $@
 
 # ============================================================================
+# v0.3: SQL shell, SQL tests, v0.2 -> v0.3 re-sign tool
+# ============================================================================
+
+SHELL_BIN  = hdglsql
+RESIGN_BIN = hdgl_resign
+
+shell: all tools/hdglsql.c
+	$(CC) $(CFLAGS) -I$(INCDIR) -o $(SHELL_BIN) tools/hdglsql.c $(LIB_STATIC) $(LDFLAGS)
+	@echo "Built: $(SHELL_BIN)   usage: ./$(SHELL_BIN) [-key SECRET] DIR"
+
+test-sql: all tests/test_sql.c
+	$(CC) $(CFLAGS) -I$(INCDIR) -o test_sql tests/test_sql.c $(LIB_STATIC) $(LDFLAGS)
+	@./test_sql && echo "SQL tests PASS" || (echo "SQL tests FAIL"; exit 1)
+	@rm -f test_sql
+
+bench-sql: all bench_sql.c
+	$(CC) $(CFLAGS) -I$(INCDIR) -o bench_sql bench_sql.c $(LIB_STATIC) $(LDFLAGS) -lsqlite3
+	@./bench_sql
+
+resign: tools/hdgl_resign.c all
+	$(CC) $(CFLAGS) -I$(INCDIR) -o $(RESIGN_BIN) tools/hdgl_resign.c $(LIB_STATIC) $(LDFLAGS)
+	@echo "Built: $(RESIGN_BIN)   usage: ./$(RESIGN_BIN) OLD_DIR NEW_DIR NEW_SECRET"
+
+# ============================================================================
 # Clean
 # ============================================================================
 
 clean:
 	@rm -rf $(OBJDIR) $(LIB_STATIC) $(LIB_SHARED) $(TEST_BIN) $(TEST_SRC) \
-	        $(BENCH_BIN) $(BENCH_SQLITE_BIN) $(MIGRATE_BIN) $(MIGRATE_BACK_BIN)
+	        $(BENCH_BIN) $(BENCH_SQLITE_BIN) $(MIGRATE_BIN) $(MIGRATE_BACK_BIN) \
+	        $(SHELL_BIN) $(RESIGN_BIN) test_sql bench_sql
 	@echo "Cleaned"
 
 # ============================================================================
@@ -141,6 +172,10 @@ help:
 	@echo "  make           Build static library (libhdglsql.a)"
 	@echo "  make shared    Build shared library (libhdglsql.so)"
 	@echo "  make test          Build + run smoke test (open/put/get/close)"
+	@echo "  make test-sql      Build + run the SQL layer tests"
+	@echo "  make shell         Build hdglsql, the sqlite3-style shell"
+	@echo "  make resign        Build hdgl_resign (carry a v0.2 store to v0.3 signing)"
+	@echo "  make bench-sql     Same SQL through HDGL-SQL and SQLite (needs libsqlite3-dev)"
 	@echo "  make bench         Build + run HDGL-SQL throughput benchmark (direct C API)"
 	@echo "  make bench-sqlite  Build + run SQLite C API benchmark (WAL, apples-to-apples)"
 	@echo "  make migrate       Build hdgl_from_sqlite  (SQLite -> HDGL-SQL)"
@@ -149,7 +184,7 @@ help:
 	@echo ""
 	@echo "Integration:"
 	@echo "  CFLAGS: -Iinclude"
-	@echo "  LDFLAGS: libhdglsql.a -lcrypto -lm"
+	@echo "  LDFLAGS: libhdglsql.a -lm"
 	@echo ""
 	@echo "Requirements:"
-	@echo "  gcc, OpenSSL dev headers (libssl-dev / openssl-devel)"
+	@echo "  gcc only (no OpenSSL since v0.3). libsqlite3-dev only for bench-sqlite / migrate tools."
