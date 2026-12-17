@@ -1185,7 +1185,15 @@ typedef struct {
     char **cols; int ncols;   /* columns for '*' */
 } source;
 
-typedef struct { long long cnt, isum; double sum; int allint, has; val best; } aggst;
+typedef struct { long long cnt, isum; double sum, err; int allint, has; val best; } aggst;
+
+/* compensated sum (Kahan-Babuska-Neumaier), the same rounding SQLite's sum/avg use */
+static void kbn_add(aggst *a, double x) {
+    double t = a->sum + x;
+    if (fabs(a->sum) >= fabs(x)) a->err += (a->sum - t) + x;
+    else a->err += (x - t) + a->sum;
+    a->sum = t;
+}
 
 typedef struct group {
     char *k; size_t kl;
@@ -1396,9 +1404,9 @@ static val agg_result(ctx *c, expr *e) {
     aggst *a = &c->g->st[e->aggi];
     switch (e->fn) {
     case A_COUNT: return v_int(a->cnt);
-    case A_SUM: if (!a->has) return v_null(); return a->allint ? v_int(a->isum) : v_real(a->sum);
-    case A_TOTAL: return v_real(a->sum);
-    case A_AVG: if (!a->has) return v_null(); return v_real(a->sum / (double)a->cnt);
+    case A_SUM: if (!a->has) return v_null(); return a->allint ? v_int(a->isum) : v_real(a->sum + a->err);
+    case A_TOTAL: return v_real(a->sum + a->err);
+    case A_AVG: if (!a->has) return v_null(); return v_real((a->sum + a->err) / (double)a->cnt);
     case A_MIN: case A_MAX: return a->has ? a->best : v_null();
     }
     return v_null();
@@ -1442,8 +1450,14 @@ static val call_func(ctx *c, expr *e) {
     }
     if (!strcasecmp(f, "ROUND")) {
         int digits = n > 1 ? (int)v_num(eval(c, e->args[1])) : 0;
-        double m = pow(10.0, digits), x = v_num(a);
-        return v_real(round(x * m) / m);
+        double x = v_num(a);
+        if (digits < 0) digits = 0;
+        if (digits > 30) digits = 30;
+        if (!(fabs(x) < 4503599627370496.0)) return v_real(x);
+        /* round the exact binary value, as SQLite does (x * 10^d would round twice) */
+        char nb[400];
+        snprintf(nb, sizeof nb, "%.*f", digits, x);
+        return v_real(strtod(nb, NULL));
     }
     if (!strcasecmp(f, "SUBSTR")) {
         size_t l; const char *s = v_str(c->ar, a, &l);
@@ -1811,9 +1825,9 @@ static void agg_step(ctx *c, group *g) {
         }
         a->has = 1;
         long long i2; double d;
-        if (v.t == T_INT) { a->isum += v.i; a->sum += (double)v.i; }
-        else if (v.t == T_REAL) { a->allint = 0; a->sum += v.r; }
-        else { int k = text_num(v.s, v.n, &i2, &d); if (k == 1) { a->isum += i2; a->sum += d; } else { a->allint = 0; a->sum += k ? d : 0.0; } }
+        if (v.t == T_INT) { a->isum += v.i; kbn_add(a, (double)v.i); }
+        else if (v.t == T_REAL) { a->allint = 0; kbn_add(a, v.r); }
+        else { int k = text_num(v.s, v.n, &i2, &d); if (k == 1) { a->isum += i2; kbn_add(a, d); } else { a->allint = 0; kbn_add(a, k ? d : 0.0); } }
     }
 }
 
@@ -2588,6 +2602,7 @@ static val affinity_c(arena *a, int code, val v) {
     if (code == 4) {
         if (v.t == T_TEXT) { if (text_num(v.s, v.n, &i, &d)) return v_real(d); return v; }
         if (v.t == T_INT) return v_real((double)v.i);
+        if (v.t == T_REAL && v.r == 0.0) return v_real(0.0);   /* stored -0.0 reads back as 0.0, as in SQLite */
         return v;
     }
     /* NUMERIC */

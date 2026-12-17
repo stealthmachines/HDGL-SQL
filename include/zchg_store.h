@@ -102,6 +102,7 @@ extern "C" {
 #define ZCHG_ERR_WRONG_SHARD    (-2)    /* key belongs to a different shard */
 #define ZCHG_ERR_INDEX_OOM      (-3)    /* index rehash failed (OOM) */
 #define ZCHG_ERR_NOT_FOUND      (-4)    /* delete of a key that is not live */
+#define ZCHG_ERR_SEAL           (-5)    /* the database did not match its seal: writes refused */
 
 /* ============================================================================
  * Record (in-memory representation of the latest frame for a phi_addr)
@@ -169,7 +170,7 @@ typedef struct {
     /* v0.3: one row list per record_type, so a type scan touches only its rows */
     void                   *_types;         /* _type_list_t[], _ntypes entries */
     uint32_t                _ntypes, _types_cap;
-    void                   *_pool;          /* v0.3: signing threads (created on first big batch) */
+    void                   *_seal;          /* v0.3: the one seal of the whole database (when a secret is set) */
     void                   *_slabs;         /* v0.3: record slabs (records are freed with the store) */
 } zchg_store_t;
 
@@ -219,6 +220,13 @@ void zchg_store_close(zchg_store_t *store);
  * zchg_store_flush — flush coalescing write buffer for all strands to disk.
  */
 int  zchg_store_flush(zchg_store_t *store);
+
+/*
+ * zchg_store_seal_state — the database's one seal (v0.3): 1 = checked and
+ * matching, 0 = no secret (no seal), -1 = did not match (nothing loaded,
+ * writes refused). The seal is rewritten at the end of every statement.
+ */
+int  zchg_store_seal_state(const zchg_store_t *store);
 
 /*
  * zchg_store_put — write a record into the lattice.

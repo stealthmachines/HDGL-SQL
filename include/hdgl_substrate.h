@@ -37,5 +37,6 @@ void hdgl_sub_unscale(hdgl_sub_t *u);               /* STEP_S */
 void hdgl_sub_air(hdgl_sub_t *u);                   /* tower step */
 void hdgl_sub_absorb(hdgl_sub_t *u, const void *p, size_t n);   /* 4-byte words, little end, zero-padded */
 void hdgl_sub_squeeze(hdgl_sub_t *u, uint8_t *out, size_t n);
+void hdgl_sub_absorb4(hdgl_sub_t *u, const uint8_t *const *q, size_t nw);   /* four registers, nw whole words each, side by side */
 
 #endif

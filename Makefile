@@ -47,7 +47,7 @@ MIGRATE_BIN      = hdgl_from_sqlite
 MIGRATE_BACK_SRC = hdgl_to_sqlite.c
 MIGRATE_BACK_BIN = hdgl_to_sqlite
 
-.PHONY: all shared test test-sql shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
+.PHONY: all shared test test-sql test-seal shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
 
 all: $(OBJDIR) $(LIB_STATIC)
 	@echo "Built: $(LIB_STATIC)"
@@ -104,6 +104,11 @@ test-sql: all tests/test_sql.c
 	$(CC) $(CFLAGS) -I$(INCDIR) -o test_sql tests/test_sql.c $(LIB_STATIC) $(LDFLAGS)
 	@./test_sql && echo "SQL tests PASS" || (echo "SQL tests FAIL"; exit 1)
 	@rm -f test_sql
+
+test-seal: all tests/test_seal.c
+	$(CC) $(CFLAGS) -I$(INCDIR) -o test_seal tests/test_seal.c $(LIB_STATIC) $(LDFLAGS)
+	@./test_seal && echo "Seal tests PASS" || (echo "Seal tests FAIL"; exit 1)
+	@rm -f test_seal
 
 bench-sql: all bench_sql.c
 	$(CC) $(CFLAGS) -I$(INCDIR) -o bench_sql bench_sql.c $(LIB_STATIC) $(LDFLAGS) -lsqlite3
@@ -173,6 +178,7 @@ help:
 	@echo "  make shared    Build shared library (libhdglsql.so)"
 	@echo "  make test          Build + run smoke test (open/put/get/close)"
 	@echo "  make test-sql      Build + run the SQL layer tests"
+	@echo "  make test-seal     Build + run the one-seal tests (tamper, crash, old stores)"
 	@echo "  make shell         Build hdglsql, the sqlite3-style shell"
 	@echo "  make resign        Build hdgl_resign (carry a v0.2 store to v0.3 signing)"
 	@echo "  make bench-sql     Same SQL through HDGL-SQL and SQLite (needs libsqlite3-dev)"

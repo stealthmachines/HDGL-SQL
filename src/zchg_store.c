@@ -46,184 +46,214 @@ typedef struct {
     size_t    len;
     size_t    cap;
     int       count;    /* frames staged */
-    size_t   *pend;     /* v0.3: offsets of staged frames still to be signed */
-    size_t    npend, pcap;
 } _strand_wbuf_t;
 
 /* ----------------------------------------------------------------------------
- * v0.3 deferred signing. Inside a batch, frames are staged unsigned and
- * signed together just before they are written. Each frame's signature
- * depends only on that frame and the secret, so the frames of a batch are
- * signed on several cores at once (POSIX threads from the C library).
- * HDGL_SIGN_THREADS=1 turns the extra threads off.
+ * One signature for the entire database (v0.3 "one glyph").
+ *
+ * Frames carry no signature of their own. Each strand file is one stream of
+ * bytes taken into one keyed register of the substrate (hdgl_substrate.h)
+ * as it is written: the register is the strand's running chain. The whole
+ * database is signed by one seal: the keyed mix of every strand's chain
+ * digest, the strand lengths and a generation number, kept in seal.hdgl.
+ * The seal file has two slots and the generation's parity picks the slot,
+ * so a torn seal write leaves the previous seal intact.
+ *
+ * The seal is rewritten at the end of every statement (zchg_store_flush,
+ * batch end, close), so a statement is all or nothing: bytes written after
+ * the last seal are an unfinished statement and are cut off at the next
+ * open. On open the whole database is checked against its seal; if it does
+ * not match (wrong secret, any altered byte) nothing loads and the store
+ * refuses writes.
+ *
+ * Stores written before this (per-frame signatures) are checked frame by
+ * frame once, and sealed if every frame passes.
  * ------------------------------------------------------------------------- */
-#include <pthread.h>
+#include "hdgl_substrate.h"
 
-typedef struct { uint8_t *frame; } _sign_job_t;
+#define _SF_VER        4                    /* sealed frame: compact header, no signature field */
+typedef struct __attribute__((packed)) {
+    uint8_t  version, type;
+    uint32_t reserved;                      /* authority (fixed point) */
+    uint32_t addr_lo, addr_hi;              /* phi address */
+    uint32_t payload_len;
+    uint64_t timestamp;
+} _sframe_hdr_t;                            /* 26 bytes */
 
 typedef struct {
-    pthread_mutex_t mu;
-    pthread_cond_t  go, done;
-    pthread_t      *th;
-    int             nth, quit;
-    unsigned        gen;
-    _sign_job_t    *jobs;
-    size_t          njobs, next, finished;
-    const char     *secret;
-    size_t          slen;
-} _sign_pool_t;
+    hdgl_sub_t u;                           /* the running chain */
+    uint8_t    part[4];                     /* bytes of an unfinished word */
+    uint32_t   np;
+    uint64_t   len;                         /* bytes taken in */
+} _chain_t;
 
-/* sign n frames in place (each the same as _sign_one: digest over the header
- * up to the signature field and the payload, signature field = 20-byte digest
- * then zeros), several side by side */
-static void _sign_frames(uint8_t *const *f, size_t n, const char *secret, size_t slen) {
-    enum { CH = 64 };
-    const uint8_t *d1[CH], *d2[CH]; size_t l2[CH]; uint8_t *out[CH];
-    for (size_t i = 0; i < n; i += CH) {
-        size_t m = n - i < CH ? n - i : CH;
-        for (size_t k = 0; k < m; k++) {
-            uint8_t *fr = f[i + k];
-            uint32_t pl; memcpy(&pl, fr + offsetof(zchg_frame_header_t, payload_len), sizeof pl);
-            d1[k] = fr; d2[k] = fr + sizeof(zchg_frame_header_t); l2[k] = pl;
-            out[k] = fr + offsetof(zchg_frame_header_t, hmac);
-            memset(out[k], 0, sizeof(((zchg_frame_header_t *)0)->hmac));
+typedef struct {
+    _chain_t *ch;                           /* one per strand */
+    uint64_t  gen;                          /* generation of the last seal written or read */
+    int       fd;                           /* seal.hdgl */
+    int       on;                           /* sealing in use (a secret is set) */
+    int       bad;                          /* the database did not verify: writes refused */
+    int       dirty;                        /* bytes written since the last seal */
+} _seal_t;
+
+#define _SEAL_MAGIC "HDGLSEAL"
+
+static void _len_in(hdgl_sub_t *u, uint64_t n) {
+    uint8_t l[8];
+    for (int k = 0; k < 8; k++) l[k] = (uint8_t)(n >> (8 * k));
+    hdgl_sub_absorb(u, l, 8);
+}
+static void _chain_init(_chain_t *c, const char *key, size_t klen, uint32_t strand) {
+    memset(c, 0, sizeof *c);
+    hdgl_sub_reset(&c->u);
+    _len_in(&c->u, klen);
+    hdgl_sub_absorb(&c->u, key, klen);
+    _len_in(&c->u, strand);
+}
+static void _chain_feed(_chain_t *c, const uint8_t *p, size_t n) {
+    c->len += n;
+    if (c->np) {
+        while (c->np < 4 && n) { c->part[c->np++] = *p++; n--; }
+        if (c->np < 4) return;
+        hdgl_sub_absorb(&c->u, c->part, 4); c->np = 0;
+    }
+    size_t whole = n & ~(size_t)3;
+    if (whole) hdgl_sub_absorb(&c->u, p, whole);
+    for (size_t k = whole; k < n; k++) c->part[c->np++] = p[k];
+}
+/* several chains fed at once: four at a time side by side */
+static void _chain_feed_many(_chain_t **c, const uint8_t **p, size_t *n, int m) {
+    int k = 0;
+    for (; k + 4 <= m; k += 4) {
+        /* finish unfinished words first, so the four streams are word aligned */
+        for (int j = 0; j < 4; j++) {
+            _chain_t *x = c[k + j];
+            if (!x->np) continue;
+            size_t take = 4 - x->np; if (take > n[k + j]) take = n[k + j];
+            _chain_feed(x, p[k + j], take); p[k + j] += take; n[k + j] -= take;
         }
-        hdgl_phimix2_many(secret, slen, m, d1, offsetof(zchg_frame_header_t, hmac), d2, l2, out, 20);
-    }
-}
-static void _sign_wb(_strand_wbuf_t *wb, const char *secret, size_t slen) {
-    enum { CH = 64 };
-    uint8_t *f[CH];
-    for (size_t i = 0; i < wb->npend; i += CH) {
-        size_t m = wb->npend - i < CH ? wb->npend - i : CH;
-        for (size_t k = 0; k < m; k++) f[k] = wb->data + wb->pend[i + k];
-        _sign_frames(f, m, secret, slen);
-    }
-    wb->npend = 0;
-}
-
-static void _pool_work(_sign_pool_t *p) {
-    for (;;) {
-        pthread_mutex_lock(&p->mu);
-        if (p->next >= p->njobs) { pthread_mutex_unlock(&p->mu); return; }
-        size_t i = p->next, end = p->next + 16 < p->njobs ? p->next + 16 : p->njobs;   /* runs of 16 frames */
-        p->next = end;
-        const char *secret = p->secret; size_t slen = p->slen;
-        pthread_mutex_unlock(&p->mu);
-        { uint8_t *f[16]; for (size_t k = i; k < end; k++) f[k - i] = p->jobs[k].frame; _sign_frames(f, end - i, secret, slen); }
-        pthread_mutex_lock(&p->mu);
-        p->finished += end - i;
-        if (p->finished >= p->njobs) pthread_cond_broadcast(&p->done);
-        pthread_mutex_unlock(&p->mu);
-    }
-}
-
-static void *_pool_main(void *arg) {
-    _sign_pool_t *p = (_sign_pool_t *)arg;
-    unsigned seen = 0;
-    for (;;) {
-        pthread_mutex_lock(&p->mu);
-        while (!p->quit && p->gen == seen) pthread_cond_wait(&p->go, &p->mu);
-        if (p->quit) { pthread_mutex_unlock(&p->mu); return NULL; }
-        seen = p->gen;
-        pthread_mutex_unlock(&p->mu);
-        _pool_work(p);
-    }
-}
-
-static _sign_pool_t *_pool_get(zchg_store_t *store) {
-    if (store->_pool) return (_sign_pool_t *)store->_pool;
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    const char *env = getenv("HDGL_SIGN_THREADS");
-    if (env && *env) n = atol(env);
-    if (n > 8) n = 8;
-    if (n < 2) return NULL;
-    _sign_pool_t *p = (_sign_pool_t *)calloc(1, sizeof *p);
-    if (!p) return NULL;
-    pthread_mutex_init(&p->mu, NULL);
-    pthread_cond_init(&p->go, NULL);
-    pthread_cond_init(&p->done, NULL);
-    p->th = (pthread_t *)calloc((size_t)n - 1, sizeof(pthread_t));
-    if (!p->th) { free(p); return NULL; }
-    for (long i = 0; i < n - 1; i++)
-        if (pthread_create(&p->th[p->nth], NULL, _pool_main, p) == 0) p->nth++;
-    store->_pool = p;
-    return p;
-}
-
-static void _pool_free(zchg_store_t *store) {
-    _sign_pool_t *p = (_sign_pool_t *)store->_pool;
-    if (!p) return;
-    pthread_mutex_lock(&p->mu); p->quit = 1; pthread_cond_broadcast(&p->go); pthread_mutex_unlock(&p->mu);
-    for (int i = 0; i < p->nth; i++) pthread_join(p->th[i], NULL);
-    pthread_mutex_destroy(&p->mu); pthread_cond_destroy(&p->go); pthread_cond_destroy(&p->done);
-    free(p->th); free(p->jobs); free(p);
-    store->_pool = NULL;
-}
-
-/* sign every staged frame of every strand (in parallel when it pays) */
-static void _sign_staged(zchg_store_t *store) {
-    _strand_wbuf_t *wb = (_strand_wbuf_t *)store->_wbuf;
-    if (!wb) return;
-    size_t total = 0;
-    for (uint32_t s = 0; s < store->strand_count; s++) total += wb[s].npend;
-    if (total == 0) return;
-    _sign_pool_t *p = total >= 1024 ? _pool_get(store) : NULL;   /* small batches: waking threads costs more than it saves */
-    if (!p) {
-        for (uint32_t s = 0; s < store->strand_count; s++) {
-            _sign_wb(&wb[s], store->cluster_secret, store->secret_len);
+        size_t common = (size_t)-1;
+        for (int j = 0; j < 4; j++) { if (c[k + j]->np) common = 0; if (n[k + j] / 4 < common) common = n[k + j] / 4; }
+        if (common) {
+            hdgl_sub_t u[4]; const uint8_t *q[4];
+            for (int j = 0; j < 4; j++) { u[j] = c[k + j]->u; q[j] = p[k + j]; }
+            hdgl_sub_absorb4(u, q, common);
+            for (int j = 0; j < 4; j++) { c[k + j]->u = u[j]; c[k + j]->len += 4 * common; p[k + j] += 4 * common; n[k + j] -= 4 * common; }
         }
-        return;
+        for (int j = 0; j < 4; j++) _chain_feed(c[k + j], p[k + j], n[k + j]);
     }
-    _sign_job_t *jobs = (_sign_job_t *)realloc(p->jobs, sizeof(_sign_job_t) * total);
-    if (!jobs) {   /* no memory for the job list: sign here */
-        for (uint32_t s = 0; s < store->strand_count; s++) {
-            _sign_wb(&wb[s], store->cluster_secret, store->secret_len);
-        }
-        return;
-    }
-    p->jobs = jobs;
-    size_t j = 0;
-    for (uint32_t s = 0; s < store->strand_count; s++) {
-        for (size_t k = 0; k < wb[s].npend; k++) jobs[j++].frame = wb[s].data + wb[s].pend[k];
-        wb[s].npend = 0;
-    }
-    pthread_mutex_lock(&p->mu);
-    p->njobs = total; p->next = 0; p->finished = 0;
-    p->secret = store->cluster_secret; p->slen = store->secret_len;
-    p->gen++;
-    pthread_cond_broadcast(&p->go);
-    pthread_mutex_unlock(&p->mu);
-    _pool_work(p);                       /* this thread signs too */
-    pthread_mutex_lock(&p->mu);
-    while (p->finished < p->njobs) pthread_cond_wait(&p->done, &p->mu);
-    p->njobs = 0;
-    pthread_mutex_unlock(&p->mu);
+    for (; k < m; k++) _chain_feed(c[k], p[k], n[k]);
+}
+static void _chain_digest(const _chain_t *c, uint8_t out[20]) {
+    hdgl_sub_t u = c->u;
+    if (c->np) hdgl_sub_absorb(&u, c->part, c->np);        /* the zero-padded tail */
+    _len_in(&u, c->len);
+    hdgl_sub_squeeze(&u, out, 20);
+}
+static void _seal_sig(const zchg_store_t *store, const uint8_t (*dig)[20], uint32_t n,
+                      uint64_t gen, const uint64_t *lens, uint8_t out[20]) {
+    hdgl_sub_t u;
+    hdgl_sub_reset(&u);
+    _len_in(&u, store->secret_len);
+    hdgl_sub_absorb(&u, store->cluster_secret, store->secret_len);
+    _len_in(&u, gen);
+    _len_in(&u, n);
+    for (uint32_t s = 0; s < n; s++) { _len_in(&u, lens[s]); hdgl_sub_absorb(&u, dig[s], 20); }
+    hdgl_sub_squeeze(&u, out, 20);
+}
+static size_t _seal_slot_size(uint32_t n) { return 8 + 8 + 4 + 8 * (size_t)n + 20; }
+
+/* write the next seal (generation + 1, slot by its parity) */
+static int _seal_write(zchg_store_t *store) {
+    _seal_t *se = (_seal_t *)store->_seal;
+    if (!se || !se->on || se->bad || !se->dirty) return 0;
+    uint32_t n = store->strand_count;
+    uint8_t (*dig)[20] = malloc(sizeof(*dig) * n);
+    uint64_t *lens = malloc(sizeof(uint64_t) * n);
+    size_t sz = _seal_slot_size(n);
+    uint8_t *slot = malloc(sz);
+    if (!dig || !lens || !slot) { free(dig); free(lens); free(slot); return -1; }
+    for (uint32_t s = 0; s < n; s++) { _chain_digest(&se->ch[s], dig[s]); lens[s] = se->ch[s].len; }
+    uint64_t gen = se->gen + 1;
+    uint8_t sig[20];
+    _seal_sig(store, (const uint8_t (*)[20])dig, n, gen, lens, sig);
+    memcpy(slot, _SEAL_MAGIC, 8);
+    memcpy(slot + 8, &gen, 8);
+    memcpy(slot + 16, &n, 4);
+    memcpy(slot + 20, lens, 8 * (size_t)n);
+    memcpy(slot + 20 + 8 * (size_t)n, sig, 20);
+    ssize_t w = pwrite(se->fd, slot, sz, (off_t)((gen & 1) * sz));   /* parity is the clock: two slots */
+    free(dig); free(lens); free(slot);
+    if (w != (ssize_t)sz) return -1;
+    se->gen = gen; se->dirty = 0;
+    return 0;
 }
 
-static void _sign_staged_one(zchg_store_t *store, _strand_wbuf_t *wb) {
-    _sign_wb(wb, store->cluster_secret, store->secret_len);
+static void _seal_free(zchg_store_t *store) {
+    _seal_t *se = (_seal_t *)store->_seal;
+    if (!se) return;
+    if (se->fd >= 0) close(se->fd);
+    free(se->ch); free(se);
+    store->_seal = NULL;
 }
 
-static int _wbuf_flush(int strand_fd, _strand_wbuf_t *wb) {
+/* write one strand's buffer, taking it into the strand's chain first */
+static int _wbuf_flush(zchg_store_t *store, uint32_t s) {
+    _strand_wbuf_t *wb = &((_strand_wbuf_t *)store->_wbuf)[s];
     if (wb->len == 0) return 0;
-    if (lseek(strand_fd, 0, SEEK_END) < 0) return -1;
-    ssize_t nw = write(strand_fd, wb->data, wb->len);
+    _seal_t *se = (_seal_t *)store->_seal;
+    if (se && se->bad) { wb->len = 0; wb->count = 0; return -1; }
+    int fd = store->strand_fd[s];
+    if (se && se->on) { _chain_feed(&se->ch[s], wb->data, wb->len); se->dirty = 1; }
+    if (lseek(fd, 0, SEEK_END) < 0) return -1;
+    ssize_t nw = write(fd, wb->data, wb->len);
     int ok = (nw == (ssize_t)wb->len) ? 0 : -1;
     wb->len   = 0;
     wb->count = 0;
     return ok;
 }
 
+/* write every strand (chains fed four at a time), then the seal */
+static int _flush_all(zchg_store_t *store) {
+    _strand_wbuf_t *wb = (_strand_wbuf_t *)store->_wbuf;
+    _seal_t *se = (_seal_t *)store->_seal;
+    if (!wb) return 0;
+    int rc = 0;
+    if (se && se->on && !se->bad) {
+        _chain_t *c[64]; const uint8_t *p[64]; size_t n[64]; int m = 0;
+        for (uint32_t s = 0; s < store->strand_count; s++) {
+            if (!wb[s].len) continue;
+            c[m] = &se->ch[s]; p[m] = wb[s].data; n[m] = wb[s].len; m++;
+            if (m == 64) { _chain_feed_many(c, p, n, m); m = 0; }
+        }
+        if (m) _chain_feed_many(c, p, n, m);
+        for (uint32_t s = 0; s < store->strand_count; s++) {
+            if (!wb[s].len) continue;
+            se->dirty = 1;
+            int fd = store->strand_fd[s];
+            if (lseek(fd, 0, SEEK_END) < 0) rc = -1;
+            else if (write(fd, wb[s].data, wb[s].len) != (ssize_t)wb[s].len) rc = -1;
+            wb[s].len = 0; wb[s].count = 0;
+        }
+        if (_seal_write(store) != 0) rc = -1;
+        return rc;
+    }
+    for (uint32_t s = 0; s < store->strand_count; s++)
+        if (_wbuf_flush(store, s) != 0) rc = -1;
+    return rc;
+}
+
 /* make room for one frame of `need` bytes at the end of the strand buffer and
- * return where it goes (the caller fills it in place: no extra copy) */
-static uint8_t *_wbuf_reserve(zchg_store_t *store, int strand_fd, _strand_wbuf_t *wb, size_t need, int stage) {
+ * return where it goes (the caller fills it in place: no extra copy). A full
+ * buffer is written early, without a seal: if the statement does not finish,
+ * those bytes are cut off at the next open. */
+static uint8_t *_wbuf_reserve(zchg_store_t *store, uint32_t s, size_t need) {
+    _strand_wbuf_t *wb = &((_strand_wbuf_t *)store->_wbuf)[s];
     if (wb->len + need > wb->cap) {
         size_t new_cap = wb->cap ? wb->cap * 2 : 4096;
         while (new_cap < wb->len + need) new_cap *= 2;
         if (new_cap > WBUF_MAX_BYTES && wb->len > 0) {
-            _sign_staged_one(store, wb);
-            if (_wbuf_flush(strand_fd, wb) != 0) return NULL;
+            if (_wbuf_flush(store, s) != 0) return NULL;
             new_cap = wb->cap >= need ? wb->cap : need * 2;
         }
         if (new_cap != wb->cap) {
@@ -232,15 +262,6 @@ static uint8_t *_wbuf_reserve(zchg_store_t *store, int strand_fd, _strand_wbuf_t
             wb->data = p;
             wb->cap  = new_cap;
         }
-    }
-    if (stage) {
-        if (wb->npend == wb->pcap) {
-            size_t nc = wb->pcap ? wb->pcap * 2 : 64;
-            size_t *np = (size_t *)realloc(wb->pend, nc * sizeof(size_t));
-            if (!np) return NULL;
-            wb->pend = np; wb->pcap = nc;
-        }
-        wb->pend[wb->npend++] = wb->len;
     }
     uint8_t *at = wb->data + wb->len;
     wb->len += need;
@@ -615,76 +636,199 @@ static uint64_t _now_ms(void) {
  * Boot scan — read strand file, reconstruct lattice index
  * ============================================================================ */
 
-static void _boot_scan_strand(zchg_store_t *store, uint32_t strand_id, int fd) {
-    if (lseek(fd, 0, SEEK_SET) < 0) return;
+/* one frame of either format, read from a buffer */
+typedef struct {
+    int       sealed;                       /* 1: v4 compact frame, 0: legacy signed frame */
+    uint8_t   type;
+    uint32_t  reserved, addr_lo, addr_hi, payload_len;
+    uint64_t  timestamp;
+    const uint8_t *hdr, *payload;
+    size_t    hdr_len;
+} _fr_t;
 
-    size_t  hdr_size = sizeof(zchg_frame_header_t);
-    uint8_t hdr_buf[sizeof(zchg_frame_header_t)];
+/* next frame at *off; 1 = a whole frame, 0 = the end (or a torn tail) */
+static int _next_frame(const uint8_t *buf, size_t len, size_t *off, _fr_t *f) {
+    size_t o = *off;
+    if (o >= len) return 0;
+    if (buf[o] == _SF_VER) {
+        _sframe_hdr_t h;
+        if (len - o < sizeof h) return 0;
+        memcpy(&h, buf + o, sizeof h);
+        if (h.payload_len > zchg_FRAME_MAX_PAYLOAD || len - o - sizeof h < h.payload_len) return 0;
+        f->sealed = 1; f->type = h.type; f->reserved = h.reserved; f->addr_lo = h.addr_lo;
+        f->addr_hi = h.addr_hi; f->payload_len = h.payload_len; f->timestamp = h.timestamp;
+        f->hdr_len = sizeof h;
+    } else {
+        zchg_frame_header_t h;
+        if (len - o < sizeof h) return 0;
+        memcpy(&h, buf + o, sizeof h);
+        if (h.payload_len > zchg_FRAME_MAX_PAYLOAD || len - o - sizeof h < h.payload_len) return 0;
+        f->sealed = 0; f->type = h.version == zchg_FRAME_VERSION ? h.type : 0; f->reserved = h.reserved;
+        f->addr_lo = h.authority_ep; f->addr_hi = h.source_ip; f->payload_len = h.payload_len;
+        f->timestamp = h.timestamp; f->hdr_len = sizeof h;
+    }
+    f->hdr = buf + o;
+    f->payload = buf + o + f->hdr_len;
+    *off = o + f->hdr_len + f->payload_len;
+    return 1;
+}
+
+/* a legacy frame's own signature (stores written before the one seal) */
+static int _legacy_ok(const zchg_store_t *store, const _fr_t *f) {
+    zchg_frame_t frame;
+    memset(&frame, 0, sizeof frame);
+    memcpy(&frame.header, f->hdr, sizeof frame.header);
+    frame.payload = (uint8_t *)f->payload;
+    frame.payload_len = f->payload_len;
+    return zchg_hmac_verify_frame(&frame, store->cluster_secret, store->secret_len) == 0;
+}
+
+/* load the first `len` bytes of a strand into the index */
+static void _load_strand(zchg_store_t *store, uint32_t strand_id, const uint8_t *buf, size_t len) {
+    size_t off = 0;
+    _fr_t f;
     uint64_t frame_count = 0;
-
-    for (;;) {
-        ssize_t nr = read(fd, hdr_buf, hdr_size);
-        if (nr == 0) break;
-        if (nr != (ssize_t)hdr_size) break;
-
-        zchg_frame_header_t hdr;
-        memcpy(&hdr, hdr_buf, hdr_size);
-
-        if (hdr.version != zchg_FRAME_VERSION || hdr.type != ZCHG_FRAME_STORE) {
-            if (hdr.payload_len > 0 && hdr.payload_len < zchg_FRAME_MAX_PAYLOAD)
-                lseek(fd, (off_t)hdr.payload_len, SEEK_CUR);
-            continue;
-        }
-
-        if (hdr.payload_len == 0 || hdr.payload_len > zchg_FRAME_MAX_PAYLOAD)
-            continue;
-
-        uint8_t *payload_buf = (uint8_t *)malloc(hdr.payload_len);
-        if (!payload_buf) break;
-
-        nr = read(fd, payload_buf, hdr.payload_len);
-        if (nr != (ssize_t)hdr.payload_len) { free(payload_buf); break; }
-
-        /* Verify the frame signature */
-        zchg_frame_t frame;
-        memset(&frame, 0, sizeof(frame));
-        frame.header      = hdr;
-        frame.payload     = payload_buf;
-        frame.payload_len = hdr.payload_len;
-
-        if (store->cluster_secret && store->secret_len > 0) {
-            if (zchg_hmac_verify_frame(&frame, store->cluster_secret,
-                                       store->secret_len) != 0) {
-                free(payload_buf);
-                continue;
-            }
-        }
-
+    while (_next_frame(buf, len, &off, &f)) {
+        if (f.type != ZCHG_FRAME_STORE || f.payload_len == 0) continue;
         frame_count++;
-
         char    rec_type[ZCHG_STORE_TYPE_MAX + 1];
         char    rec_ref[ZCHG_STORE_REF_LEN];
-        char   *rec_key      = NULL;
-        int     rec_tomb     = 0;
-        char   *rec_json     = NULL;
+        char   *rec_key = NULL, *rec_json = NULL;
+        int     rec_tomb = 0;
         size_t  rec_json_len = 0;
-
-        if (_decode_payload(payload_buf, hdr.payload_len,
-                            rec_type, rec_ref, &rec_key, &rec_tomb,
-                            &rec_json, &rec_json_len) != 0) {
-            free(payload_buf);
-            continue;
-        }
-        free(payload_buf);
-
-        uint64_t phi_addr  = _ADDR_JOIN(hdr.authority_ep, hdr.source_ip);
-        double   authority = _FP_TO_W(hdr.reserved);
-
-        _index_apply(store, strand_id, phi_addr, rec_type, rec_ref, rec_key, rec_tomb,
-                     rec_json, rec_json_len, hdr.timestamp, authority, 1);
+        if (_decode_payload(f.payload, f.payload_len, rec_type, rec_ref, &rec_key, &rec_tomb,
+                            &rec_json, &rec_json_len) != 0) continue;
+        _index_apply(store, strand_id, _ADDR_JOIN(f.addr_lo, f.addr_hi), rec_type, rec_ref, rec_key,
+                     rec_tomb, rec_json, rec_json_len, f.timestamp, _FP_TO_W(f.reserved), 1);
     }
-
     store->strands[strand_id].frame_count += frame_count;
+}
+
+static uint8_t *_read_all(int fd, size_t *len) {
+    struct stat st;
+    *len = 0;
+    if (fstat(fd, &st) != 0) return NULL;
+    size_t n = (size_t)st.st_size;
+    uint8_t *buf = malloc(n ? n : 1);
+    if (!buf) return NULL;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = pread(fd, buf + got, n - got, (off_t)got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    *len = got;
+    return buf;
+}
+
+/* check one seal slot against the strands; on a match the chains hold the
+ * sealed bytes and *gen its generation */
+static int _seal_check(zchg_store_t *store, const uint8_t *slot, uint8_t **buf, size_t *len) {
+    _seal_t *se = (_seal_t *)store->_seal;
+    uint32_t n = store->strand_count, sn;
+    if (memcmp(slot, _SEAL_MAGIC, 8) != 0) return 0;
+    memcpy(&sn, slot + 16, 4);
+    if (sn != n) return 0;
+    uint64_t gen; memcpy(&gen, slot + 8, 8);
+    uint64_t *lens = malloc(8 * (size_t)n);
+    uint8_t (*dig)[20] = malloc(sizeof(*dig) * n);
+    if (!lens || !dig) { free(lens); free(dig); return 0; }
+    memcpy(lens, slot + 20, 8 * (size_t)n);
+    int ok = 1;
+    for (uint32_t s = 0; s < n && ok; s++) if (lens[s] > len[s]) ok = 0;
+    if (ok) {
+        _chain_t *c[64]; const uint8_t *p[64]; size_t m[64]; int k = 0;
+        for (uint32_t s = 0; s < n; s++) {
+            _chain_init(&se->ch[s], store->cluster_secret, store->secret_len, s);
+            c[k] = &se->ch[s]; p[k] = buf[s]; m[k] = (size_t)lens[s]; k++;
+            if (k == 64) { _chain_feed_many(c, p, m, k); k = 0; }
+        }
+        if (k) _chain_feed_many(c, p, m, k);
+        for (uint32_t s = 0; s < n; s++) _chain_digest(&se->ch[s], dig[s]);
+        uint8_t sig[20];
+        _seal_sig(store, (const uint8_t (*)[20])dig, n, gen, lens, sig);
+        uint8_t d = 0;
+        for (int i = 0; i < 20; i++) d |= sig[i] ^ slot[20 + 8 * (size_t)n + i];
+        ok = d == 0;
+    }
+    if (ok) { se->gen = gen; for (uint32_t s = 0; s < n; s++) len[s] = (size_t)lens[s]; }
+    free(lens); free(dig);
+    return ok;
+}
+
+/* Boot: read every strand, check the database against its one seal, load it.
+ *   no secret          - load every frame, no checks, no seal
+ *   a seal matches     - cut off any unsealed tail (an unfinished statement), load
+ *   no seal at all     - a store from before the seal: check each frame's own
+ *                        signature once; if all pass, load and seal it
+ *   otherwise          - load nothing, refuse writes */
+static int _boot(zchg_store_t *store) {
+    uint32_t n = store->strand_count;
+    uint8_t **buf = calloc(n, sizeof *buf);
+    size_t *len = calloc(n, sizeof *len);
+    if (!buf || !len) { free(buf); free(len); return -1; }
+    int rc = 0;
+    for (uint32_t s = 0; s < n; s++) {
+        buf[s] = _read_all(store->strand_fd[s], &len[s]);
+        if (!buf[s]) { rc = -1; goto out; }
+    }
+    _seal_t *se = (_seal_t *)store->_seal;
+    if (!se) {
+        for (uint32_t s = 0; s < n; s++) _load_strand(store, s, buf[s], len[s]);
+        goto out;
+    }
+    size_t sz = _seal_slot_size(n);
+    uint8_t *slots = calloc(2, sz);
+    if (!slots) { rc = -1; goto out; }
+    ssize_t got = pread(se->fd, slots, 2 * sz, 0);
+    int have[2] = { 0, 0 };
+    uint64_t g[2] = { 0, 0 };
+    for (int i = 0; i < 2; i++)
+        if (got >= (ssize_t)((i + 1) * sz) && memcmp(slots + i * sz, _SEAL_MAGIC, 8) == 0) {
+            have[i] = 1; memcpy(&g[i], slots + i * sz + 8, 8);
+        }
+    int first = (have[0] && have[1]) ? (g[1] > g[0]) : have[1];   /* the newer slot first */
+    int ok = 0;
+    for (int t = 0; t < 2 && !ok; t++) {
+        int i = t ? !first : first;
+        if (have[i]) ok = _seal_check(store, slots + i * sz, buf, len);
+    }
+    if (ok) {
+        for (uint32_t s = 0; s < n; s++) {
+            struct stat st;
+            if (fstat(store->strand_fd[s], &st) == 0 && (uint64_t)st.st_size > len[s])
+                if (ftruncate(store->strand_fd[s], (off_t)len[s]) != 0) rc = -1;
+            _load_strand(store, s, buf[s], len[s]);
+        }
+        se->dirty = 0;
+    } else if (have[0] || have[1]) {
+        se->bad = 1;                                   /* sealed, but the seal does not match */
+    } else {
+        /* no seal yet: a new store or one written before the seal */
+        int fail = 0;
+        for (uint32_t s = 0; s < n && !fail; s++) {
+            size_t off = 0; _fr_t f;
+            while (_next_frame(buf[s], len[s], &off, &f)) {
+                if (f.sealed || !_legacy_ok(store, &f)) { fail = 1; break; }
+            }
+            if (!fail && off != len[s]) fail = 1;      /* bytes that are not whole frames */
+        }
+        if (fail) se->bad = 1;
+        else {
+            for (uint32_t s = 0; s < n; s++) {
+                _chain_init(&se->ch[s], store->cluster_secret, store->secret_len, s);
+                _chain_feed(&se->ch[s], buf[s], len[s]);
+                _load_strand(store, s, buf[s], len[s]);
+            }
+            se->gen = 0; se->dirty = 1;
+            if (_seal_write(store) != 0) rc = -1;      /* the first seal */
+        }
+    }
+    free(slots);
+out:
+    for (uint32_t s = 0; s < n; s++) free(buf[s]);
+    free(buf); free(len);
+    return rc;
 }
 
 /* ============================================================================
@@ -785,10 +929,31 @@ int zchg_store_open_ex(zchg_store_t *store,
         store->strand_fd[s] = fd;
     }
 
-    /* Boot scan */
-    for (uint32_t s = 0; s < strand_count; s++) {
-        _boot_scan_strand(store, s, store->strand_fd[s]);
+    /* The one seal (only when a secret is set) */
+    if (cluster_secret && secret_len > 0) {
+        _seal_t *se = calloc(1, sizeof *se);
+        if (!se) goto fail;
+        store->_seal = se;
+        se->fd = -1;
+        se->ch = calloc(strand_count, sizeof(_chain_t));
+        if (!se->ch) goto fail;
+        for (uint32_t s = 0; s < strand_count; s++)
+            _chain_init(&se->ch[s], cluster_secret, secret_len, s);
+        char path[768];
+        snprintf(path, sizeof path, "%s/seal.hdgl", store_dir);
+        se->fd = open(path, O_RDWR | O_CREAT, 0644);
+        if (se->fd < 0) {
+            fprintf(stderr, "[HDGL-sql] Cannot open seal file %s: %s\n", path, strerror(errno));
+            goto fail;
+        }
+        se->on = 1;
     }
+
+    /* Boot: check the seal, load the lattice */
+    if (_boot(store) != 0) goto fail;
+    if (store->_seal && ((_seal_t *)store->_seal)->bad)
+        fprintf(stderr, "[HDGL-sql] %s does not match its seal (wrong secret or altered bytes): "
+                "nothing loaded, writes refused\n", store_dir);
 
     /* Boot summary (set HDGL_QUIET=1 to silence) */
     if (getenv("HDGL_QUIET")) return 0;
@@ -808,6 +973,9 @@ int zchg_store_open_ex(zchg_store_t *store,
     return 0;
 
 fail:
+    if (store->strand_fd)
+        for (uint32_t s = 0; s < strand_count; s++) if (store->strand_fd[s] > 0) close(store->strand_fd[s]);
+    _seal_free(store);
     free(store->strand_fd); store->strand_fd = NULL;
     free(store->strands);   store->strands   = NULL;
     free(store->index);     store->index     = NULL;
@@ -838,14 +1006,9 @@ void zchg_store_close(zchg_store_t *store) {
     _strand_wbuf_t *wbuf = (_strand_wbuf_t *)store->_wbuf;
 
     if (wbuf && store->strand_fd) {
-        _sign_staged(store);
-        for (uint32_t s = 0; s < store->strand_count; s++) {
-            if (store->strand_fd[s] > 0)
-                _wbuf_flush(store->strand_fd[s], &wbuf[s]);
-        }
+        _flush_all(store);
         for (uint32_t s = 0; s < store->strand_count; s++) {
             if (wbuf[s].data) { free(wbuf[s].data); wbuf[s].data = NULL; }
-            free(wbuf[s].pend); wbuf[s].pend = NULL; wbuf[s].npend = wbuf[s].pcap = 0;
             if (store->strand_fd[s] > 0) {
                 close(store->strand_fd[s]);
                 store->strand_fd[s] = -1;
@@ -867,7 +1030,7 @@ void zchg_store_close(zchg_store_t *store) {
     }
     _rec_slabs_free(store);
 
-    _pool_free(store);
+    _seal_free(store);
     if (store->_types) {
         _type_list_t *tl = (_type_list_t *)store->_types;
         for (uint32_t i = 0; i < store->_ntypes; i++) { free(tl[i].recs); free(tl[i].log); }
@@ -887,14 +1050,7 @@ void zchg_store_close(zchg_store_t *store) {
 
 int zchg_store_flush(zchg_store_t *store) {
     if (!store || !store->_wbuf) return -1;
-    _strand_wbuf_t *wbuf = (_strand_wbuf_t *)store->_wbuf;
-    _sign_staged(store);
-    int rc = 0;
-    for (uint32_t s = 0; s < store->strand_count; s++) {
-        if (store->strand_fd[s] > 0)
-            if (_wbuf_flush(store->strand_fd[s], &wbuf[s]) != 0) rc = -1;
-    }
-    return rc;
+    return _flush_all(store);
 }
 
 /* ============================================================================
@@ -946,8 +1102,8 @@ static int _put_frame_phi(zchg_store_t *store, const char *key, uint64_t phi_add
 
     if (!have_phi) phi_addr = zchg_compute_phi_tau(key, strlen(key));
     uint32_t strand   = _strand_of(phi_addr, store->strand_count);
-    int      fd       = store->strand_fd[strand];
     _strand_wbuf_t *wbuf = &((_strand_wbuf_t *)store->_wbuf)[strand];
+    if (store->_seal && ((_seal_t *)store->_seal)->bad) _PF_FAIL(ZCHG_ERR_SEAL);
 
     /* EMA continuation from existing record */
     zchg_store_record_t *existing =
@@ -965,11 +1121,9 @@ static int _put_frame_phi(zchg_store_t *store, const char *key, uint64_t phi_add
     size_t ref_len  = lattice_ref ? strnlen(lattice_ref, 16) : 0;
     size_t key_len  = strnlen(key, ZCHG_STORE_KEY_MAX);
     size_t enc_len  = 1 + type_len + 1 + ref_len + 2 + key_len + payload_len;
-    int signing = store->cluster_secret && store->secret_len > 0;
-    int stage   = signing && store->batch > 0;          /* signed at batch end, on several cores */
-    uint8_t *at = _wbuf_reserve(store, fd, wbuf, sizeof(zchg_frame_header_t) + enc_len, stage);
+    uint8_t *at = _wbuf_reserve(store, strand, sizeof(_sframe_hdr_t) + enc_len);
     if (!at) _PF_FAIL(ZCHG_ERR);
-    uint8_t *enc = at + sizeof(zchg_frame_header_t), *q = enc;
+    uint8_t *enc = at + sizeof(_sframe_hdr_t), *q = enc;
     *q++ = (uint8_t)(type_len | 0x80 | (tomb ? 0x40 : 0));
     if (type_len) { memcpy(q, record_type, type_len); q += type_len; }
     *q++ = (uint8_t)ref_len;
@@ -978,26 +1132,21 @@ static int _put_frame_phi(zchg_store_t *store, const char *key, uint64_t phi_add
     memcpy(q, key, key_len); q += key_len;
     if (payload_len) memcpy(q, payload, payload_len);
 
-    /* Build frame */
-    zchg_frame_t frame;
-    memset(&frame, 0, sizeof(frame));
-    frame.header.version      = zchg_FRAME_VERSION;
-    frame.header.type         = ZCHG_FRAME_STORE;
-    frame.header.strand_id    = (uint8_t)(strand & 0xFF);
-    frame.header.reserved     = _W_TO_FP(new_w);
-    frame.header.authority_ep = _ADDR_LO(phi_addr);
-    frame.header.source_ip    = _ADDR_HI(phi_addr);
-    frame.header.payload_len  = (uint32_t)enc_len;
-    frame.header.timestamp    = _now_ms();
-    frame.payload             = enc;
-    frame.payload_len         = enc_len;
-
-    if (signing && !stage)
-        zchg_hmac_sign_frame(&frame, store->cluster_secret, store->secret_len);
-    memcpy(at, &frame.header, sizeof(frame.header));
+    /* the compact frame: no signature of its own (the database has one seal) */
+    _sframe_hdr_t h;
+    h.version     = _SF_VER;
+    h.type        = ZCHG_FRAME_STORE;
+    h.reserved    = _W_TO_FP(new_w);
+    h.addr_lo     = _ADDR_LO(phi_addr);
+    h.addr_hi     = _ADDR_HI(phi_addr);
+    h.payload_len = (uint32_t)enc_len;
+    h.timestamp   = _now_ms();
+    memcpy(at, &h, sizeof h);
 
     int rc;
-    if (store->batch == 0 && wbuf->count >= WBUF_FLUSH_COUNT && _wbuf_flush(fd, wbuf) != 0) _PF_FAIL(ZCHG_ERR);
+    if (store->batch == 0 && wbuf->count >= WBUF_FLUSH_COUNT) {   /* outside a batch every put is its own statement */
+        if (_wbuf_flush(store, strand) != 0 || _seal_write(store) != 0) _PF_FAIL(ZCHG_ERR);
+    }
 
     char *kcopy, *jcopy;
     if (own) { kcopy = (char *)key; jcopy = (char *)payload; }
@@ -1013,7 +1162,7 @@ static int _put_frame_phi(zchg_store_t *store, const char *key, uint64_t phi_add
     if (record_type) memcpy(tbuf, record_type, strnlen(record_type, ZCHG_STORE_TYPE_MAX));
     if (lattice_ref) memcpy(rbuf, lattice_ref, strnlen(lattice_ref, 16));
     rc = _index_apply(store, strand, phi_addr, tbuf, rbuf, kcopy, tomb,
-                      jcopy, payload_len, frame.header.timestamp, new_w, 0);
+                      jcopy, payload_len, h.timestamp, new_w, 0);
     if (rc != ZCHG_OK) return rc;
 
     zchg_strand_signal_t *sig = &store->strands[strand];
@@ -1149,41 +1298,35 @@ int zchg_store_frames(zchg_store_t *store, uint64_t phi_filter, const char *type
     zchg_store_flush(store);
     uint32_t s0 = 0, s1 = store->strand_count;
     if (phi_filter) { s0 = _strand_of(phi_filter, store->strand_count); s1 = s0 + 1; }
+    if (store->_seal && ((_seal_t *)store->_seal)->bad) return -1;
     for (uint32_t s = s0; s < s1; s++) {
-        int fd = store->strand_fd[s];
-        off_t off = 0;
-        zchg_frame_header_t hdr;
-        for (;;) {
-            if (pread(fd, &hdr, sizeof hdr, off) != (ssize_t)sizeof hdr) break;
-            off += (off_t)sizeof hdr;
-            if (hdr.payload_len > zchg_FRAME_MAX_PAYLOAD) break;
-            if (hdr.version != zchg_FRAME_VERSION || hdr.type != ZCHG_FRAME_STORE ||
-                hdr.payload_len == 0) { off += hdr.payload_len; continue; }
-            uint64_t phi = _ADDR_JOIN(hdr.authority_ep, hdr.source_ip);
-            if (phi_filter && phi != phi_filter) { off += hdr.payload_len; continue; }
-            uint8_t *buf = (uint8_t *)malloc(hdr.payload_len);
-            if (!buf) return -1;
-            if (pread(fd, buf, hdr.payload_len, off) != (ssize_t)hdr.payload_len) { free(buf); break; }
-            off += hdr.payload_len;
-            if (store->cluster_secret && store->secret_len > 0) {
-                zchg_frame_t f; memset(&f, 0, sizeof f);
-                f.header = hdr; f.payload = buf; f.payload_len = hdr.payload_len;
-                if (zchg_hmac_verify_frame(&f, store->cluster_secret, store->secret_len) != 0) { free(buf); continue; }
-            }
+        size_t len;
+        uint8_t *buf = _read_all(store->strand_fd[s], &len);
+        if (!buf) return -1;
+        size_t off = 0; _fr_t f;
+        while (_next_frame(buf, len, &off, &f)) {
+            if (f.type != ZCHG_FRAME_STORE || f.payload_len == 0) continue;
+            uint64_t phi = _ADDR_JOIN(f.addr_lo, f.addr_hi);
+            if (phi_filter && phi != phi_filter) continue;
             zchg_store_record_t r; memset(&r, 0, sizeof r);
             int tomb = 0;
-            if (_decode_payload(buf, hdr.payload_len, r.record_type, r.lattice_ref,
-                                &r.key, &tomb, &r.payload, &r.payload_len) != 0) { free(buf); continue; }
-            free(buf);
+            if (_decode_payload(f.payload, f.payload_len, r.record_type, r.lattice_ref,
+                                &r.key, &tomb, &r.payload, &r.payload_len) != 0) continue;
             if (!type_filter || strncmp(r.record_type, type_filter, ZCHG_STORE_TYPE_MAX) == 0) {
                 r.phi_addr = phi; r.strand_id = s; r.deleted = (uint8_t)tomb;
-                r.authority_w = _FP_TO_W(hdr.reserved); r.last_ts = hdr.timestamp;
+                r.authority_w = _FP_TO_W(f.reserved); r.last_ts = f.timestamp;
                 cb(&r, user);
             }
             free(r.key); free(r.payload);
         }
+        free(buf);
     }
     return 0;
+}
+
+int zchg_store_seal_state(const zchg_store_t *store) {
+    if (!store || !store->_seal) return 0;
+    return ((const _seal_t *)store->_seal)->bad ? -1 : 1;
 }
 
 void zchg_store_batch_begin(zchg_store_t *store) { if (store) store->batch++; }
