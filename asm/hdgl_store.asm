@@ -53,6 +53,10 @@
 %define H_LEN       6240    ; u64[64] strand lengths on disk
 %define H_DIR       6752    ; store directory (512)
 %define H_PATH      7264    ; scratch path (600)
+%define H_MUT       7872    ; u64 records changed (put/del applied), ever
+%define H_LOG       7880    ; ptr: change log, the last LOGCAP changed records (0 = off)
+%define H_TMOVE     7888    ; u64 times a record changed its type
+%define LOGCAP      65536
 %define H_SIZE      20480               ; + the SQL context (hdgl_sql.asm) at 8192
 
 ; chain (64 bytes): substrate a b s steps, part[4], np, len
@@ -80,6 +84,8 @@
 %define R_RLEN  59
 %define R_TYPE  64
 %define R_REF   96
+%define R_STAG  116     ; u32 tag of the column snapshot the row is in (hdgl_sql.asm)
+%define R_SROW  120     ; u32 its row there
 %define R_SIZE  128
 
 %define ERR        -1
@@ -1184,6 +1190,19 @@ section .text
     inc  dword [rbx + H_IUSED]
     jmp  .ap_fill
 .ap_have:
+    movzx eax, byte [r13 + R_TLEN]      ; a record that changes its type: snapshots start over
+    test eax, eax
+    jz   .ap_tsame
+    cmp  al, [r12 + 57]
+    jne  .ap_tmove
+    mov  rsi, [r12 + 64]
+    lea  rdi, [r13 + R_TYPE]
+    mov  ecx, eax
+    repe cmpsb
+    je   .ap_tsame
+.ap_tmove:
+    inc  qword [rbx + H_TMOVE]
+.ap_tsame:
     cmp  byte [r12 + 60], 0
     je   .ap_fill
     movsd xmm0, [r13 + R_AUTH]          ; boot: EMA on a record seen before
@@ -1235,6 +1254,14 @@ section .text
     mov  [r13 + R_AUTH], rax
     mov  rax, [r12 + 40]
     mov  [r13 + R_TS], rax
+    mov  rcx, [rbx + H_LOG]             ; the change log, when a snapshot reads it
+    test rcx, rcx
+    jz   .ap_nolog
+    mov  rax, [rbx + H_MUT]
+    and  eax, LOGCAP - 1
+    mov  [rcx + rax*8], r13
+.ap_nolog:
+    inc  qword [rbx + H_MUT]
     mov  eax, 0
     jmp  .ap_ret
 .ap_fail:

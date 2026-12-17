@@ -219,7 +219,19 @@ What the two builds do, checked rather than assumed:
 
 - **Same bytes as C.** `make test-asm` runs random puts, deletes and statements through both stores with one clock and compares every file byte for byte (77,881 checks over 9 seeds, 8 and 16 strands), then opens each database with the other build, flips a byte, uses a wrong secret and cuts a strand mid-statement. `make test-asm-sql` runs random SQL scripts (four tables, `INSERT OR REPLACE/IGNORE`, column lists, defaults, `NOT NULL`, `REFERENCES`, `UPDATE`, `DELETE`, `DROP`/`CREATE`, `BEGIN`/`COMMIT`) through `hdgl_exec` and `hz_sql`: each statement must succeed or fail in both, `SELECT`s must return the same rows, and the files must be identical after every statement (200 seeds × 800 statements: 266,970 checks, 0 failed).
 - **On the router (QEMU).** `sql open <secret>`, then plain SQL after `sql`: `sql CREATE TABLE ...`, `sql INSERT ...`, `sql SELECT * FROM users`. The database survives a reboot; a wrong secret or one flipped bit in a strand sector loads nothing and refuses reads and writes. `./hdgl_metal_extract bin/hdgl_router64.img ./from_metal` copies the store off the image, and `./hdglsql -key <secret> ./from_metal` opens it with the seal matching and the same rows.
-- **Speed.** Raw store (`make bench-asm`): asm and C are level (puts ~2.5 M/s, gets 8–12 M/s, open + seal check of 500 k rows ~140 ms, both). SQL subset, one core, 20 k rows: asm is ahead of the C front end on key `SELECT` (~0.9 M vs ~0.8 M q/s) and key `UPDATE` (~0.39 M vs ~0.31 M q/s), behind on `INSERT` (~0.73 M vs ~1.25 M rows/s) and well behind on filtered scans (~1.7 ms vs ~0.3 ms), because it has none of the C build's column snapshots: a scan reads each row's JSON.
+- **Column caching (native, in asm).** Each table the asm SQL touches gets a column snapshot: every live row's key (as a number when it is one) and each column's JSON value with a 32-bit hash, laid out column by column. The store keeps a change log (the last 65,536 records written or deleted, from the first snapshot on); a snapshot catches up by rereading only the logged rows, and is rebuilt only when the log has wrapped past it, more than half its rows are dead, or a record changed tables. A `WHERE col = value` scan compares hashes in one tight loop and reads the bytes only on a hash match; `SELECT` output reads the cells; the next rowid is the snapshot's largest number key. Each table's parsed `CREATE TABLE` is cached too, checked against its schema record on every statement. Single-key reads and writes never touch a snapshot.
+- **Speed.** Raw store (`make bench-asm`): asm and C are level (puts ~2 M/s, gets 6–7 M/s, open + seal check ~200 ms on 2 M records, both). SQL, one core (`taskset -c 0`), 20 k rows, statements as text through `hz_sql` and `hdgl_exec`, median of 5:
+
+  | Workload | C front end | asm | |
+  |----------|-------------|-----|--|
+  | `INSERT` one row per statement, in `BEGIN`/`COMMIT` | 0.95 M/s | 0.90 M/s | level |
+  | `SELECT * FROM u WHERE id = n` | 0.50 M q/s | 0.90 M q/s | asm 1.8× |
+  | `UPDATE u SET age = .. WHERE id = n` | 0.22 M q/s | 0.39 M q/s | asm 1.7× |
+  | `SELECT COUNT(*) FROM u WHERE age = 42` | 0.07 ms | 0.018 ms | asm ~4× |
+  | `SELECT name FROM u WHERE age = 42` (222 rows out) | 2.4 ms | 0.27 ms | asm ~9× |
+  | one `UPDATE` by key, then that `COUNT` | 0.42 ms | 0.02 ms | asm ~20× |
+
+  Plainly: the asm side writes rows as `a|b` text to a buffer, the C side hands each row to a callback, so the row-output line mostly measures that. Prepared statements (`hdgl_prepare`) exist only in C and stay its fastest path for single-key reads (2.4 M q/s above). asm `SELECT` sorts its rows by key and has no `ORDER BY`, joins or aggregates beyond `COUNT(*)`.
 
 The asm SQL subset, plainly:
 

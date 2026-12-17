@@ -51,7 +51,7 @@ Also `sql put <key> <type> <json>`, `sql get <key>`, `sql del <key>`, `sql begin
 
 | LBA | What |
 |-----|------|
-| 2048 + | the module (`hdgl_store.bin`, ~19 KB) |
+| 2048 + | the module (`hdgl_store.bin`, ~22 KB) |
 | 4096–4097 | `seal.hdgl` (both slots) |
 | 4104 + s × 8192 | strand s, 4 MiB each, 8 strands |
 

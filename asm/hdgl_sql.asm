@@ -74,7 +74,44 @@
 %define Q_RID0K    (Q + 8305)   ; byte: Q_RID0 known
 %define Q_WROTE    (Q + 8306)
 %define Q_NOSORT   (Q + 8307)   ; byte: COUNT(*) needs no key order
-%define Q_SZ       8312
+%define Q_TC       (Q + 8312)   ; ptr: table cache, TC_MAX entries (schema parsed + column snapshot)
+%define Q_CUR      (Q + 8320)   ; the statement's table entry, 0 = none
+%define Q_TCN      (Q + 8328)   ; next entry to reuse
+%define Q_SNAPG    (Q + 8336)   ; u32 snapshot tags handed out
+%define Q_RIX      (Q + 8344)   ; ptr: u32 row numbers a scan kept
+%define Q_RIXCAP   (Q + 8352)
+%define Q_RIXV     (Q + 8360)   ; byte: Q_ROWS came from the snapshot Q_SNAP, rows in Q_RIX
+%define Q_SNAP     (Q + 8368)
+%define Q_SZ       8376
+
+; table cache entry
+%define TC_MAX     16
+%define E_NAME     0            ; 32, NUL-terminated
+%define E_JSON     32           ; the schema record's JSON, as parsed (copy)
+%define E_JLEN     40
+%define E_SQL      48           ; the CREATE text, unescaped: column names point here
+%define E_NCOL     56
+%define E_PK       60
+%define E_REFC     64
+%define E_SNAP     72
+%define E_COLS     80           ; Q_COLS (16 x 48)
+%define E_DEF      848          ; Q_DEF (16 x 24)
+%define E_SIZE     1232
+
+; column snapshot: every live row of one table, its columns side by side
+%define S_TAG      0            ; u32, also in each row's record (R_STAG)
+%define S_MUT      8            ; H_MUT it has caught up to
+%define S_TMOVE    16
+%define S_N        24           ; rows (dead ones too)
+%define S_CAP      32
+%define S_RECS     40           ; record* [cap]
+%define S_KEYS     48           ; [cap] x 16: number, kind (0 dead, 1 number, 2 text)
+%define S_CELLS    56           ; [ncol][cap] x 16: JSON value ptr, u32 len, u32 hash
+%define S_NCOL     64
+%define S_MAX      72           ; largest number key
+%define S_MAXK     80           ; 0 not known, 1 S_MAX, 2 no number keys
+%define S_DEAD     88
+%define S_SIZE     96
 %define Q_PHMAX    512
 %ifndef SYS_write
 %define SYS_write  1
@@ -878,10 +915,14 @@
     lea  rax, [rbx + Q_KEY]
     ret
 
-; .q_schema  rbx = H, rsi = table, rcx = len -> eax 1 found (columns parsed) / 0
+; .q_schema  rbx = H, rsi = table, rcx = len -> eax 1 found (columns in Q_COLS) / 0
+;   Parsed once: the table cache keeps each table's columns, checked against
+;   its schema record (same JSON = same columns) on every statement.
 .q_schema:
     push r12
     push r13
+    push r14
+    mov  qword [rbx + Q_CUR], 0
     mov  [rbx + Q_TNAME], rsi
     mov  [rbx + Q_TNLEN], rcx
     push rsi                            ; the name, NUL-terminated, for puts (type)
@@ -900,42 +941,64 @@
     lea  rsi, [.q_s_schema]
     mov  ecx, 8
     call .q_key
-    sub  rsp, 16
+    mov  rdi, rax
+    call .hz_key_phi
     mov  rdi, rbx
     mov  rsi, rax
-    mov  rdx, rsp
-    lea  rcx, [rsp + 8]
-    call .hz_get
-    mov  r12, [rsp]
-    mov  r13, [rsp + 8]
-    add  rsp, 16
-    test eax, eax
+    call .hz_find
+    test rax, rax
     jz   .sc_no
-    mov  rdi, r12                       ; {"name":..,"sql":"CREATE ..."}
-    mov  rsi, r13
+    cmp  byte [rax + R_DEL], 0
+    jne  .sc_no
+    mov  r12, rax                       ; the schema record
+    call .tc_find                       ; rax = entry or 0
+    test rax, rax
+    jz   .sc_parse
+    mov  r14, rax
+    mov  ecx, [r12 + R_JLEN]
+    cmp  rcx, [r14 + E_JLEN]
+    jne  .sc_parse
+    mov  rsi, [r12 + R_JSON]
+    mov  rdi, [r14 + E_JSON]
+    repe cmpsb
+    jne  .sc_parse
+.sc_use:                                ; r14 = entry: its columns become the statement's
+    lea  rsi, [r14 + E_COLS]
+    lea  rdi, [rbx + Q_COLS]
+    mov  ecx, 16 * C_SZ
+    rep  movsb
+    lea  rsi, [r14 + E_DEF]
+    lea  rdi, [rbx + Q_DEF]
+    mov  ecx, 16 * V_SZ
+    rep  movsb
+    mov  eax, [r14 + E_NCOL]
+    mov  [rbx + Q_NCOL], eax
+    mov  eax, [r14 + E_PK]
+    mov  [rbx + Q_PK], eax
+    mov  eax, [r14 + E_REFC]
+    mov  [rbx + Q_REFC], eax
+    mov  [rbx + Q_CUR], r14
+    mov  eax, 1
+    jmp  .sc_ret
+.sc_parse:
+    mov  rdi, [r12 + R_JSON]            ; {"name":..,"sql":"CREATE ..."}
+    mov  esi, [r12 + R_JLEN]
     lea  rdx, [.q_s_sql]
     mov  ecx, 3
     call .q_jfield
     test rax, rax
     jz   .sc_no
-    ; unescape the sql text into the schema buffer
-    mov  r12, rax
-    mov  r13, rdx
-    lea  rsi, [r13 + 16]
-    cmp  rsi, [rbx + Q_SCBCAP]
-    jbe  .sc_buf
-    push rsi
-    push rsi
+    mov  r13, rax                       ; "..." (quoted)
+    mov  r14, rdx
+    lea  rsi, [r14 + 16]                ; its own buffer: the column names live there
     mov  rdi, rbx
     call .hz_alloc
-    pop  rcx
-    pop  rcx
+    test rax, rax
+    jz   .sc_no
     mov  [rbx + Q_SCB], rax
-    mov  [rbx + Q_SCBCAP], rcx
-.sc_buf:
-    mov  rdi, [rbx + Q_SCB]
-    lea  rsi, [r12 + 1]
-    lea  rcx, [r13 - 2]
+    mov  rdi, rax
+    lea  rsi, [r13 + 1]
+    lea  rcx, [r14 - 2]
 .sc_un:
     test rcx, rcx
     jle  .sc_und
@@ -981,12 +1044,739 @@
     pop  qword [rbx + Q_TLEN]
     pop  qword [rbx + Q_TOK]
     pop  qword [rbx + Q_P]
+    ; keep it in the table cache
+    call .tc_find
+    test rax, rax
+    jnz  .sc_have
+    call .tc_slot
+    test rax, rax
+    jz   .sc_nocache
+.sc_have:
+    mov  r14, rax
+    lea  rsi, [rbx + Q_TZ]
+    mov  rdi, r14
+    mov  ecx, 32
+    rep  movsb
+    mov  esi, [r12 + R_JLEN]            ; the JSON it was parsed from
+    add  rsi, 16
+    mov  rdi, rbx
+    call .hz_alloc
+    test rax, rax
+    jz   .sc_nocache0
+    mov  [r14 + E_JSON], rax
+    mov  rdi, rax
+    mov  rsi, [r12 + R_JSON]
+    mov  ecx, [r12 + R_JLEN]
+    mov  [r14 + E_JLEN], rcx
+    rep  movsb
+    mov  rax, [rbx + Q_SCB]
+    mov  [r14 + E_SQL], rax
+    lea  rsi, [rbx + Q_COLS]
+    lea  rdi, [r14 + E_COLS]
+    mov  ecx, 16 * C_SZ
+    rep  movsb
+    lea  rsi, [rbx + Q_DEF]
+    lea  rdi, [r14 + E_DEF]
+    mov  ecx, 16 * V_SZ
+    rep  movsb
+    mov  eax, [rbx + Q_NCOL]
+    mov  [r14 + E_NCOL], eax
+    mov  eax, [rbx + Q_PK]
+    mov  [r14 + E_PK], eax
+    mov  eax, [rbx + Q_REFC]
+    mov  [r14 + E_REFC], eax
+    mov  qword [r14 + E_SNAP], 0        ; new columns: a new snapshot
+    mov  [rbx + Q_CUR], r14
+.sc_nocache:
     mov  eax, 1
+    jmp  .sc_ret
+.sc_nocache0:
+    mov  byte [r14], 0                  ; half filled: not an entry
+    mov  eax, 1
+    jmp  .sc_ret
+.sc_no:
+    mov  eax, 0
+.sc_ret:
+    pop  r14
     pop  r13
     pop  r12
     ret
-.sc_no:
+
+; .tc_find  rbx = H -> rax = the cache entry named Q_TZ, or 0
+.tc_find:
+    mov  rax, [rbx + Q_TC]
+    test rax, rax
+    jz   .tf_r
+    mov  r8d, TC_MAX
+.tf_l:
+    mov  ecx, 0
+.tf_c:
+    mov  dl, [rax + rcx]
+    cmp  dl, [rbx + Q_TZ + rcx]
+    jne  .tf_n
+    test dl, dl
+    jz   .tf_hit
+    inc  ecx
+    cmp  ecx, 32
+    jb   .tf_c
+.tf_hit:
+    cmp  byte [rax], 0
+    je   .tf_n
+    ret
+.tf_n:
+    add  rax, E_SIZE
+    dec  r8d
+    jnz  .tf_l
     mov  eax, 0
+.tf_r:
+    ret
+
+; .tc_slot  rbx = H -> rax = an entry to fill (an empty one, else the next in turn), zeroed
+.tc_slot:
+    cmp  qword [rbx + Q_TC], 0
+    jne  .ts_have
+    mov  rdi, rbx
+    mov  esi, TC_MAX * E_SIZE
+    call .hz_alloc
+    test rax, rax
+    jz   .ts_r
+    mov  [rbx + Q_TC], rax
+    mov  rdi, rax
+    mov  ecx, TC_MAX * E_SIZE
+    mov  al, 0
+    rep  stosb
+.ts_have:
+    mov  rax, [rbx + Q_TC]
+    mov  ecx, TC_MAX
+.ts_e:
+    cmp  byte [rax], 0
+    je   .ts_z
+    add  rax, E_SIZE
+    dec  ecx
+    jnz  .ts_e
+    mov  rax, [rbx + Q_TCN]             ; all taken: the next in turn
+    inc  qword [rbx + Q_TCN]
+    and  eax, TC_MAX - 1
+    imul rax, rax, E_SIZE
+    add  rax, [rbx + Q_TC]
+.ts_z:
+    push rax
+    mov  rdi, rax
+    mov  ecx, E_SIZE
+    mov  al, 0
+    rep  stosb
+    pop  rax
+.ts_r:
+    ret
+
+; ── column snapshots ───────────────────────────────────────────────────────
+; .q_hash  rsi = bytes, rcx = n -> eax (FNV-1a, 32 bits)
+.q_hash:
+    mov  eax, 0x811c9dc5
+.qh_l:
+    test rcx, rcx
+    jz   .qh_r
+    xor  al, [rsi]
+    imul eax, eax, 0x01000193
+    inc  rsi
+    dec  rcx
+    jmp  .qh_l
+.qh_r:
+    ret
+
+; .snap_sync  rbx = H, Q_CUR set -> rax = the table's snapshot, caught up with
+;   every change since it was last read (from the store's change log), or 0
+.snap_sync:
+    push r12
+    push r13
+    push r14
+    push r15
+    mov  r12, [rbx + Q_CUR]
+    cmp  qword [rbx + H_LOG], 0         ; the change log, from the first snapshot on
+    jne  .ss_log
+    mov  rdi, rbx
+    mov  esi, LOGCAP * 8
+    call .hz_alloc
+    test rax, rax
+    jz   .ss_fail
+    mov  [rbx + H_LOG], rax
+.ss_log:
+    mov  r13, [r12 + E_SNAP]
+    test r13, r13
+    jz   .ss_build
+    mov  rax, [r13 + S_TMOVE]
+    cmp  rax, [rbx + H_TMOVE]
+    jne  .ss_build
+    mov  rax, [rbx + H_MUT]
+    sub  rax, [r13 + S_MUT]
+    cmp  rax, LOGCAP
+    ja   .ss_build
+    mov  rax, [r13 + S_DEAD]            ; mostly dead rows: start over, packed
+    cmp  rax, 1024
+    jb   .ss_catch
+    shl  rax, 1
+    cmp  rax, [r13 + S_N]
+    ja   .ss_build
+.ss_catch:
+    mov  r14, [r13 + S_MUT]
+.ss_cl:
+    cmp  r14, [rbx + H_MUT]
+    jae  .ss_done
+    mov  rax, [rbx + H_LOG]
+    mov  ecx, r14d
+    and  ecx, LOGCAP - 1
+    mov  rdi, [rax + rcx*8]
+    call .snap_rec
+    inc  r14
+    jmp  .ss_cl
+.ss_build:
+    test r13, r13
+    jnz  .ss_reuse
+    mov  rdi, rbx
+    mov  esi, S_SIZE
+    call .hz_alloc
+    test rax, rax
+    jz   .ss_fail
+    mov  r13, rax
+    mov  rdi, rax
+    mov  ecx, S_SIZE
+    mov  al, 0
+    rep  stosb
+    mov  [r12 + E_SNAP], r13
+.ss_reuse:
+    mov  eax, [r12 + E_NCOL]
+    cmp  rax, [r13 + S_NCOL]
+    je   .ss_keep
+    mov  [r13 + S_NCOL], rax            ; other columns: other arrays
+    mov  qword [r13 + S_CAP], 0
+.ss_keep:
+    inc  dword [rbx + Q_SNAPG]          ; a new tag: rows of an older build no longer match
+    mov  eax, [rbx + Q_SNAPG]
+    mov  [r13 + S_TAG], eax
+    mov  qword [r13 + S_N], 0
+    mov  qword [r13 + S_DEAD], 0
+    mov  qword [r13 + S_MAXK], 0
+    mov  rax, [rbx + H_TMOVE]
+    mov  [r13 + S_TMOVE], rax
+    mov  r14d, 0                        ; every live record of the table
+.ss_bl:
+    cmp  r14d, [rbx + H_ICAP]
+    jae  .ss_done
+    mov  rax, [rbx + H_INDEX]
+    mov  rcx, r14
+    shl  rcx, 4
+    mov  rdi, [rax + rcx + 8]
+    inc  r14d
+    test rdi, rdi
+    jz   .ss_bl
+    call .snap_rec
+    jmp  .ss_bl
+.ss_done:
+    mov  rax, [rbx + H_MUT]
+    mov  [r13 + S_MUT], rax
+    mov  rax, r13
+    jmp  .ss_r
+.ss_fail:
+    mov  eax, 0
+.ss_r:
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    ret
+
+; .rec_is_table  rbx = H, rdi = record -> ZF set when it is a live row of Q_TZ
+.rec_is_table:
+    cmp  byte [rdi + R_DEL], 0
+    jne  .rt_r
+    mov  ecx, 0
+.rt_l:
+    mov  al, [rdi + R_TYPE + rcx]
+    cmp  al, [rbx + Q_TZ + rcx]
+    jne  .rt_r
+    test al, al
+    jz   .rt_r
+    inc  ecx
+    cmp  ecx, 32
+    jb   .rt_l
+.rt_r:
+    ret
+
+; .snap_rec  rbx = H, r13 = snapshot, r12 = entry, rdi = a changed record
+.snap_rec:
+    push r15
+    mov  r15, rdi
+    mov  eax, [r15 + R_STAG]
+    cmp  eax, [r13 + S_TAG]
+    jne  .sn_new
+    mov  rdi, r15                       ; a row of ours: still one?
+    call .rec_is_table
+    jne  .sn_kill
+    mov  edx, [r15 + R_SROW]
+    call .snap_decode
+    jmp  .sn_r
+.sn_kill:
+    mov  dword [r15 + R_STAG], 0
+    mov  edx, [r15 + R_SROW]
+    mov  rax, [r13 + S_KEYS]
+    shl  rdx, 4
+    cmp  qword [rax + rdx + 8], 0
+    je   .sn_r
+    cmp  qword [rax + rdx + 8], 1       ; the largest number key may have gone
+    jne  .sn_k1
+    mov  rcx, [rax + rdx]
+    cmp  rcx, [r13 + S_MAX]
+    jne  .sn_k1
+    mov  qword [r13 + S_MAXK], 0
+.sn_k1:
+    mov  qword [rax + rdx + 8], 0
+    inc  qword [r13 + S_DEAD]
+    jmp  .sn_r
+.sn_new:
+    mov  rdi, r15
+    call .rec_is_table
+    jne  .sn_r
+    mov  rax, [r13 + S_N]               ; a new row
+    cmp  rax, [r13 + S_CAP]
+    jb   .sn_fit
+    call .snap_grow
+    test eax, eax
+    jnz  .sn_r
+.sn_fit:
+    mov  rdx, [r13 + S_N]
+    inc  qword [r13 + S_N]
+    mov  rax, [r13 + S_RECS]
+    mov  [rax + rdx*8], r15
+    mov  eax, [r13 + S_TAG]
+    mov  [r15 + R_STAG], eax
+    mov  [r15 + R_SROW], edx
+    call .snap_decode
+.sn_r:
+    pop  r15
+    ret
+
+; .snap_grow  rbx = H, r13 = snapshot -> eax 0 / -1    room for twice the rows
+.snap_grow:
+    push r12
+    push r14
+    push r15
+    push rbp
+    mov  r14, [r13 + S_CAP]
+    lea  r15, [r14*2]
+    cmp  r15, 256
+    jae  .sg_n
+    mov  r15d, 256
+.sg_n:
+    mov  rsi, r15                       ; records
+    shl  rsi, 3
+    mov  rdi, rbx
+    call .hz_alloc
+    test rax, rax
+    jz   .sg_fail
+    mov  rdi, rax
+    mov  rsi, [r13 + S_RECS]
+    mov  rcx, [r13 + S_N]
+    shl  rcx, 3
+    mov  [r13 + S_RECS], rax
+    rep  movsb
+    mov  rsi, r15                       ; keys
+    shl  rsi, 4
+    mov  rdi, rbx
+    call .hz_alloc
+    test rax, rax
+    jz   .sg_fail
+    mov  rdi, rax
+    mov  rsi, [r13 + S_KEYS]
+    mov  rcx, [r13 + S_N]
+    shl  rcx, 4
+    mov  [r13 + S_KEYS], rax
+    rep  movsb
+    mov  rsi, r15                       ; cells, column by column
+    imul rsi, [r13 + S_NCOL]
+    shl  rsi, 4
+    add  rsi, 16
+    mov  rdi, rbx
+    call .hz_alloc
+    test rax, rax
+    jz   .sg_fail
+    mov  r12, [r13 + S_CELLS]
+    mov  [r13 + S_CELLS], rax
+    mov  ebp, 0
+.sg_c:
+    cmp  rbp, [r13 + S_NCOL]
+    jae  .sg_d
+    mov  rdi, rbp                       ; new: column at rbp * new cap
+    imul rdi, r15
+    shl  rdi, 4
+    add  rdi, [r13 + S_CELLS]
+    mov  rsi, rbp                       ; old: at rbp * old cap
+    imul rsi, r14
+    shl  rsi, 4
+    add  rsi, r12
+    mov  rcx, [r13 + S_N]
+    shl  rcx, 4
+    rep  movsb
+    inc  rbp
+    jmp  .sg_c
+.sg_d:
+    mov  [r13 + S_CAP], r15
+    mov  eax, 0
+    jmp  .sg_r
+.sg_fail:
+    mov  eax, -1
+.sg_r:
+    pop  rbp
+    pop  r15
+    pop  r14
+    pop  r12
+    ret
+
+; .snap_decode  rbx = H, r13 = snapshot, r12 = entry, r15 = record, edx = row
+;   the row's key (number or text) and every column's JSON value with its hash
+.snap_decode:
+    push r14
+    push rbp
+    push r12
+    mov  ebp, edx
+    mov  rdi, r15                       ; the key
+    call .q_sortkey
+    setc cl
+    mov  rdx, rbp
+    shl  rdx, 4
+    add  rdx, [r13 + S_KEYS]
+    test cl, cl
+    jnz  .sd_text
+    mov  [rdx], rax
+    mov  qword [rdx + 8], 1
+    cmp  qword [r13 + S_MAXK], 1
+    jne  .sd_m2
+    cmp  rax, [r13 + S_MAX]
+    jle  .sd_cols
+    mov  [r13 + S_MAX], rax
+    jmp  .sd_cols
+.sd_m2:
+    cmp  qword [r13 + S_MAXK], 2        ; none so far: this one
+    jne  .sd_cols
+    mov  [r13 + S_MAX], rax
+    mov  qword [r13 + S_MAXK], 1
+    jmp  .sd_cols
+.sd_text:
+    mov  qword [rdx], 0
+    mov  qword [rdx + 8], 2
+.sd_cols:
+    mov  r14d, 0
+.sd_c:
+    cmp  r14, [r13 + S_NCOL]
+    jae  .sd_d
+    imul rax, r14, C_SZ
+    mov  rdx, [r12 + E_COLS + rax]
+    mov  rcx, [r12 + E_COLS + rax + 8]
+    mov  rdi, [r15 + R_JSON]
+    mov  esi, [r15 + R_JLEN]
+    call .q_jfield
+    mov  r8, r14                        ; cell (column r14, row rbp)
+    imul r8, [r13 + S_CAP]
+    add  r8, rbp
+    shl  r8, 4
+    add  r8, [r13 + S_CELLS]
+    mov  [r8], rax
+    mov  [r8 + 8], edx
+    mov  rsi, rax
+    mov  ecx, edx
+    call .q_hash
+    mov  [r8 + 12], eax
+    inc  r14
+    jmp  .sd_c
+.sd_d:
+    pop  r12
+    pop  rbp
+    pop  r14
+    ret
+
+; .snap_max  rbx = H, r13 = snapshot -> CF clear and rax = the largest number key, CF set: none
+.snap_max:
+    cmp  qword [r13 + S_MAXK], 0
+    jne  .sm_k
+    mov  qword [r13 + S_MAXK], 2
+    mov  rcx, 0
+    mov  rdx, [r13 + S_KEYS]
+.sm_l:
+    cmp  rcx, [r13 + S_N]
+    jae  .sm_k
+    cmp  qword [rdx + 8], 1
+    jne  .sm_n
+    mov  rax, [rdx]
+    cmp  qword [r13 + S_MAXK], 1
+    jne  .sm_set
+    cmp  rax, [r13 + S_MAX]
+    jle  .sm_n
+.sm_set:
+    mov  [r13 + S_MAX], rax
+    mov  qword [r13 + S_MAXK], 1
+.sm_n:
+    add  rdx, 16
+    inc  rcx
+    jmp  .sm_l
+.sm_k:
+    cmp  qword [r13 + S_MAXK], 1
+    jne  .sm_none
+    mov  rax, [r13 + S_MAX]
+    clc
+    ret
+.sm_none:
+    stc
+    ret
+
+; .snap_before  rbx = H, r13 = snapshot, edi = row a, esi = row b -> CF set if a sorts first
+;   the same order as .q_before: numbers first by value, then bytes, shorter first
+.snap_before:
+    mov  rax, [r13 + S_KEYS]
+    mov  r8, rdi
+    shl  r8, 4
+    mov  r9, rsi
+    shl  r9, 4
+    mov  rcx, [rax + r8 + 8]
+    cmp  rcx, [rax + r9 + 8]
+    jb   .sb_yes
+    ja   .sb_no
+    cmp  rcx, 1
+    jne  .sb_bytes
+    mov  rcx, [rax + r8]
+    cmp  rcx, [rax + r9]
+    jl   .sb_yes
+    jg   .sb_no
+.sb_bytes:
+    push r12
+    mov  rax, [r13 + S_RECS]
+    mov  r8, [rax + rdi*8]
+    mov  r9, [rax + rsi*8]
+    mov  r10, [rbx + Q_TNLEN]
+    inc  r10
+    mov  rdi, [r8 + R_KEY]
+    add  rdi, r10
+    mov  edx, [r8 + R_KLEN]
+    sub  rdx, r10
+    mov  rsi, [r9 + R_KEY]
+    add  rsi, r10
+    mov  ecx, [r9 + R_KLEN]
+    sub  rcx, r10
+.sbt:
+    test rdx, rdx
+    jz   .sb_ashort
+    test rcx, rcx
+    jz   .sb_no1
+    mov  al, [rdi]
+    cmp  al, [rsi]
+    jb   .sb_yes1
+    ja   .sb_no1
+    inc  rdi
+    inc  rsi
+    dec  rdx
+    dec  rcx
+    jmp  .sbt
+.sb_ashort:
+    test rcx, rcx
+    jnz  .sb_yes1
+.sb_no1:
+    pop  r12
+.sb_no:
+    clc
+    ret
+.sb_yes1:
+    pop  r12
+.sb_yes:
+    stc
+    ret
+
+; .snap_sort  rbx = H, r13 = snapshot, r10 = n    Q_RIX[0..n) in key order (shell sort)
+.snap_sort:
+    push r12
+    push r14
+    push r15
+    push rbp
+    push r10
+    mov  r12, r10
+    shr  r12, 1
+.st_gap:
+    test r12, r12
+    jz   .st_end
+    mov  r14, r12                       ; i
+.st_i:
+    cmp  r14, [rsp]
+    jae  .st_ng
+    mov  rax, [rbx + Q_RIX]
+    mov  r15d, [rax + r14*4]
+    mov  rbp, r14                       ; j
+.st_j:
+    cmp  rbp, r12
+    jb   .st_put
+    mov  rax, [rbx + Q_RIX]
+    mov  rcx, rbp
+    sub  rcx, r12
+    mov  esi, [rax + rcx*4]
+    mov  edi, r15d
+    push rcx
+    call .snap_before
+    pop  rcx
+    jnc  .st_put
+    mov  rax, [rbx + Q_RIX]
+    mov  edx, [rax + rcx*4]
+    mov  [rax + rbp*4], edx
+    mov  rbp, rcx
+    jmp  .st_j
+.st_put:
+    mov  rax, [rbx + Q_RIX]
+    mov  [rax + rbp*4], r15d
+    inc  r14
+    jmp  .st_i
+.st_ng:
+    shr  r12, 1
+    jmp  .st_gap
+.st_end:
+    pop  r10
+    pop  rbp
+    pop  r15
+    pop  r14
+    pop  r12
+    ret
+
+; .snap_collect  rbx = H -> eax 1 done (Q_ROWS / Q_RN, rows in Q_RIX) / 0 no snapshot
+;   every live row, or those whose WHERE column holds the value: compared by hash,
+;   then by bytes, against the value written as JSON (as the row stores it)
+.snap_collect:
+    push r12
+    push r13
+    push r14
+    push r15
+    cmp  qword [rbx + Q_CUR], 0
+    je   .sc0
+    call .snap_sync
+    test rax, rax
+    jz   .sc0
+    mov  r13, rax
+    mov  r12, [rbx + Q_CUR]
+    mov  rax, [r13 + S_N]               ; room for every row
+    cmp  rax, [rbx + Q_RIXCAP]
+    jbe  .scl_rix
+    lea  rsi, [rax*8 + 64]
+    mov  rdi, rbx
+    call .hz_alloc
+    test rax, rax
+    jz   .sc0
+    mov  [rbx + Q_RIX], rax
+    mov  rax, [r13 + S_N]
+    lea  rax, [rax*2 + 16]
+    mov  [rbx + Q_RIXCAP], rax
+.scl_rix:
+    mov  r10, 0                         ; kept
+    mov  r11, [rbx + Q_RIX]
+    mov  rdi, [r13 + S_KEYS]
+    mov  r8, [r13 + S_N]
+    movsxd rax, dword [rbx + Q_WCOL]
+    cmp  rax, -1
+    jne  .scl_w
+    mov  rcx, 0
+.scl_all:
+    cmp  rcx, r8
+    jae  .scl_kept
+    cmp  qword [rdi + 8], 0
+    je   .scl_an
+    mov  [r11 + r10*4], ecx
+    inc  r10
+.scl_an:
+    add  rdi, 16
+    inc  rcx
+    jmp  .scl_all
+.scl_w:
+    cmp  qword [rbx + Q_WVAL], T_NULL   ; col = NULL matches nothing
+    je   .scl_kept
+    push r8
+    push rdi
+    mov  qword [rbx + Q_JLEN], 0        ; the value as JSON, and its hash
+    lea  rdi, [rbx + Q_WVAL]
+    call .jb_val
+    mov  rsi, [rbx + Q_JB]
+    mov  rcx, [rbx + Q_JLEN]
+    call .q_hash
+    mov  r9d, eax
+    pop  rdi
+    pop  r8
+    movsxd rax, dword [rbx + Q_WCOL]
+    imul rax, [r13 + S_CAP]
+    shl  rax, 4
+    mov  r14, [r13 + S_CELLS]
+    add  r14, rax                       ; the column's cells
+    mov  r15, [rbx + Q_JLEN]
+    mov  r10, 0
+    mov  r11, [rbx + Q_RIX]
+    mov  rcx, 0
+.scl_l:
+    cmp  rcx, r8
+    jae  .scl_kept
+    cmp  r9d, [r14 + 12]
+    jne  .scl_n
+    cmp  r15d, [r14 + 8]
+    jne  .scl_n
+    cmp  qword [rdi + 8], 0
+    je   .scl_n
+    push rcx
+    push rdi
+    mov  rsi, [r14]
+    mov  rdi, [rbx + Q_JB]
+    mov  rcx, r15
+    repe cmpsb
+    pop  rdi
+    pop  rcx
+    jne  .scl_n
+    mov  [r11 + r10*4], ecx
+    inc  r10
+.scl_n:
+    add  r14, 16
+    add  rdi, 16
+    inc  rcx
+    jmp  .scl_l
+.scl_kept:
+    mov  [rbx + Q_RN], r10
+    mov  [rbx + Q_SNAP], r13
+    mov  byte [rbx + Q_RIXV], 1
+    cmp  byte [rbx + Q_NOSORT], 0       ; COUNT(*): the number is all
+    jne  .sc1
+    call .snap_sort
+    mov  rax, [rbx + Q_RN]              ; Q_ROWS: the records, in that order
+    cmp  rax, [rbx + Q_RCAP]
+    jbe  .scl_rows
+    lea  rsi, [rax*8 + 64]
+    mov  rdi, rbx
+    call .hz_alloc
+    test rax, rax
+    jz   .sc0
+    mov  [rbx + Q_ROWS], rax
+    mov  rax, [rbx + Q_RN]
+    lea  rax, [rax + 8]
+    mov  [rbx + Q_RCAP], rax
+.scl_rows:
+    mov  rcx, 0
+    mov  rdx, [rbx + Q_RIX]
+    mov  rsi, [r13 + S_RECS]
+    mov  rdi, [rbx + Q_ROWS]
+.scl_r:
+    cmp  rcx, [rbx + Q_RN]
+    jae  .sc1
+    mov  eax, [rdx + rcx*4]
+    mov  rax, [rsi + rax*8]
+    mov  [rdi + rcx*8], rax
+    inc  rcx
+    jmp  .scl_r
+.sc1:
+    mov  eax, 1
+    jmp  .scl_ret
+.sc0:
+    mov  byte [rbx + Q_RIXV], 0
+    mov  qword [rbx + Q_RN], 0
+    mov  eax, 0
+.scl_ret:
+    pop  r15
+    pop  r14
     pop  r13
     pop  r12
     ret
@@ -1240,6 +2030,7 @@
 .q_collect:
     push r12
     mov  qword [rbx + Q_RN], 0
+    mov  byte [rbx + Q_RIXV], 0
     ; WHERE on the primary key: one probe
     mov  eax, [rbx + Q_WCOL]
     cmp  eax, -1
@@ -1269,7 +2060,10 @@
     call .q_take
     jmp  .co_done
 .co_scan:
-    ; the table's name as a type (NUL-terminated copy)
+    call .snap_collect                  ; the table's column snapshot
+    test eax, eax
+    jnz  .co_done
+    ; no snapshot (a table with no CREATE TABLE): every record of the type
     lea  rdi, [rbx + Q_TMP]
     mov  rsi, [rbx + Q_TNAME]
     mov  rcx, [rbx + Q_TNLEN]
@@ -1918,6 +2712,18 @@
     jne  .nr_have
     push r12
     push r13
+    cmp  qword [rbx + Q_CUR], 0         ; the snapshot keeps the largest number key
+    je   .nr_scan
+    call .snap_sync
+    test rax, rax
+    jz   .nr_scan
+    mov  r13, rax
+    call .snap_max
+    mov  r13, rax
+    jnc  .nr_d
+    mov  r13, 0
+    jmp  .nr_d
+.nr_scan:
     mov  dword [rbx + Q_WCOL], -1
     call .q_collect
     mov  r13, 0                         ; the largest integer key (none: next is 1)
@@ -2289,6 +3095,23 @@
     mov  rdi, rbx
     call .q_outc
 .se_c1:
+    cmp  byte [rbx + Q_RIXV], 0         ; from the snapshot: the cell
+    je   .se_js
+    mov  r8, [rbx + Q_SNAP]
+    mov  eax, [rbx + Q_SELC + r14*4]
+    imul rax, [r8 + S_CAP]
+    mov  rcx, [rbx + Q_RIX]
+    mov  ecx, [rcx + r12*4]
+    add  rax, rcx
+    shl  rax, 4
+    add  rax, [r8 + S_CELLS]
+    mov  rsi, [rax]
+    mov  ecx, [rax + 8]
+    mov  rdi, rbx
+    call .q_outval
+    inc  r14d
+    jmp  .se_c
+.se_js:
     mov  eax, [rbx + Q_SELC + r14*4]
     imul rax, rax, C_SZ
     mov  rdx, [rbx + Q_COLS + rax]

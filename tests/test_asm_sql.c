@@ -19,6 +19,7 @@ void *hz_open(const char *dir, const char *secret, size_t slen, uint32_t strands
 void  hz_close(void *h);
 int   hz_sql(void *h, const char *text);
 int   hz_get(void *h, const char *key, const char **json, size_t *jlen);
+int   hz_put(void *h, const char *key, const char *type, const char *ref, const char *json, size_t jlen);
 int   hz_state(void *h);
 uint64_t hz_live(void *h);
 extern uint64_t hz_clock_ms;
@@ -137,6 +138,55 @@ static void gen(buf *b) {
     }
 }
 
+/* one statement through both; the same answer, or the same failure */
+static void both(hdgl_db *c, void *a, const char *q, int seed) {
+    buf co = {0}; bput(&co, "", 0);
+    char *err = NULL; int arc;
+    int crc = hdgl_exec(c, q, c_row, &co, &err);
+    char *ao = asm_run(a, q, &arc);
+    int aerr = !strncmp(ao, "Error:", 6);
+    CHECK((crc != HDGL_OK) == aerr, "seed %d bulk: [%.80s] C %s / asm %s", seed, q, crc == HDGL_OK ? "ok" : err, aerr ? ao : "ok");
+    if (crc == HDGL_OK && !aerr) {
+        char *x = sorted(co.s), *y = sorted(ao);
+        CHECK(!strcmp(x, y), "seed %d bulk: [%.80s] answers differ (%zu vs %zu bytes)", seed, q, strlen(x), strlen(y));
+        free(x); free(y);
+    }
+    hdgl_free(err); free(co.s); free(ao);
+}
+/* big volumes: more changes than the asm change log holds, mostly dead
+ * snapshots, a row that moves to another table */
+static void bulk(hdgl_db *c, void *a, int seed) {
+    char q[8192];
+    both(c, a, "CREATE TABLE IF NOT EXISTS log (msg TEXT, n INTEGER)", seed);
+    both(c, a, "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT DEFAULT 'none', n INTEGER)", seed);
+    both(c, a, "SELECT COUNT(*) FROM log WHERE n = 3", seed);        /* a snapshot, then 70,000 changes */
+    for (int st = 0; st < 700; st++) {
+        int l = snprintf(q, sizeof q, "INSERT INTO log VALUES ");
+        for (int r = 0; r < 100; r++) l += snprintf(q + l, sizeof q - (size_t)l, "%s('m%d', %d)", r ? ", " : "", st * 100 + r, (st * 100 + r) % 12);
+        both(c, a, q, seed);
+    }
+    both(c, a, "SELECT COUNT(*) FROM log WHERE n = 3", seed);
+    both(c, a, "SELECT * FROM log WHERE n = 11", seed);
+    for (int n = 0; n < 8; n++) { snprintf(q, sizeof q, "DELETE FROM log WHERE n = %d", n); both(c, a, q, seed); }
+    both(c, a, "SELECT COUNT(*) FROM log", seed);                    /* two thirds dead: packed again */
+    both(c, a, "INSERT INTO log VALUES ('after', 1)", seed);
+    both(c, a, "SELECT * FROM log WHERE msg = 'after'", seed);
+    both(c, a, "UPDATE log SET msg = 'nine' WHERE n = 9", seed);
+    both(c, a, "SELECT COUNT(*) FROM log WHERE msg = 'nine'", seed);
+    both(c, a, "SELECT COUNT(*) FROM kv", seed);
+    /* a record moves to another table (raw put), then back */
+    zchg_store_t *cs = hdgl_store(c);
+    const char *mj = "{\"k\":\"moved\",\"v\":\"x\",\"n\":1}";
+    int r1 = zchg_store_put(cs, "log/70005", "kv", NULL, mj, strlen(mj)), r2 = hz_put(a, "log/70005", "kv", NULL, mj, strlen(mj));
+    CHECK(r1 == 0 && r2 == 0, "raw put %d %d", r1, r2);
+    both(c, a, "SELECT COUNT(*) FROM log", seed);
+    both(c, a, "SELECT * FROM kv", seed);
+    const char *lj = "{\"msg\":\"back\",\"n\":10}";
+    r1 = zchg_store_put(cs, "log/70005", "log", NULL, lj, strlen(lj)); r2 = hz_put(a, "log/70005", "log", NULL, lj, strlen(lj));
+    both(c, a, "SELECT * FROM log WHERE n = 10", seed);
+    both(c, a, "SELECT * FROM kv", seed);
+}
+
 /* every live record (key, table, parent, json) of one database, sorted */
 static char *dump(const char *dir, uint32_t strands) {
     zchg_store_t s; buf o = {0}; bput(&o, "", 0);
@@ -201,6 +251,7 @@ int main(int argc, char **argv) {
             }
         }
         if (inbatch) { char *e = NULL; int rc; hdgl_exec(c, "COMMIT", NULL, NULL, &e); hdgl_free(e); free(asm_run(a, "COMMIT", &rc)); }
+        if (seed % 6 == 1) bulk(c, a, seed);
         hdgl_close(c); hz_close(a);
         char *dc = dump(DC, strands), *da = dump(DA, strands);
         CHECK(!strcmp(dc, da) && !strstr(dc, "BAD SEAL"), "seed %d: the two databases hold different rows", seed);
