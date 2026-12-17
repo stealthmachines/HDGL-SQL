@@ -161,7 +161,17 @@ static void _seal_sig(const zchg_store_t *store, const uint8_t (*dig)[20], uint3
     for (uint32_t s = 0; s < n; s++) { _len_in(&u, lens[s]); hdgl_sub_absorb(&u, dig[s], 20); }
     hdgl_sub_squeeze(&u, out, 20);
 }
-static size_t _seal_slot_size(uint32_t n) { return 8 + 8 + 4 + 8 * (size_t)n + 20; }
+/* slot = magic 8 | gen 8 | n 4 | lens 8n | sig 20 | whole 8
+ * "whole" is an unkeyed mix of the slot's other bytes: it tells a slot torn
+ * by a crash during its own write (then the slot before it is used) from a
+ * whole slot that does not match the strands (then nothing loads). */
+static size_t _seal_slot_size(uint32_t n) { return 8 + 8 + 4 + 8 * (size_t)n + 20 + 8; }
+static void _slot_whole(const uint8_t *slot, size_t sz, uint8_t out[8]) {
+    hdgl_sub_t u;
+    hdgl_sub_reset(&u);
+    hdgl_sub_absorb(&u, slot, sz - 8);
+    hdgl_sub_squeeze(&u, out, 8);
+}
 
 /* write the next seal (generation + 1, slot by its parity) */
 static int _seal_write(zchg_store_t *store) {
@@ -182,6 +192,7 @@ static int _seal_write(zchg_store_t *store) {
     memcpy(slot + 16, &n, 4);
     memcpy(slot + 20, lens, 8 * (size_t)n);
     memcpy(slot + 20 + 8 * (size_t)n, sig, 20);
+    _slot_whole(slot, sz, slot + sz - 8);
     ssize_t w = pwrite(se->fd, slot, sz, (off_t)((gen & 1) * sz));   /* parity is the clock: two slots */
     free(dig); free(lens); free(slot);
     if (w != (ssize_t)sz) return -1;
@@ -781,18 +792,22 @@ static int _boot(zchg_store_t *store) {
     uint8_t *slots = calloc(2, sz);
     if (!slots) { rc = -1; goto out; }
     ssize_t got = pread(se->fd, slots, 2 * sz, 0);
-    int have[2] = { 0, 0 };
+    int have[2] = { 0, 0 }, whole[2] = { 0, 0 };
     uint64_t g[2] = { 0, 0 };
     for (int i = 0; i < 2; i++)
         if (got >= (ssize_t)((i + 1) * sz) && memcmp(slots + i * sz, _SEAL_MAGIC, 8) == 0) {
+            uint8_t w[8];
             have[i] = 1; memcpy(&g[i], slots + i * sz + 8, 8);
+            _slot_whole(slots + i * sz, sz, w);
+            whole[i] = memcmp(w, slots + (i + 1) * sz - 8, 8) == 0;
         }
-    int first = (have[0] && have[1]) ? (g[1] > g[0]) : have[1];   /* the newer slot first */
-    int ok = 0;
-    for (int t = 0; t < 2 && !ok; t++) {
-        int i = t ? !first : first;
-        if (have[i]) ok = _seal_check(store, slots + i * sz, buf, len);
-    }
+    /* the newest whole slot, and only it: a slot torn by a crash is passed
+     * over, but a whole slot that does not match is never worked around */
+    int pick = -1;
+    if (whole[0] && whole[1]) pick = g[1] > g[0];
+    else if (whole[0]) pick = 0;
+    else if (whole[1]) pick = 1;
+    int ok = pick >= 0 && _seal_check(store, slots + pick * sz, buf, len);
     if (ok) {
         for (uint32_t s = 0; s < n; s++) {
             struct stat st;
@@ -1140,7 +1155,8 @@ static int _put_frame_phi(zchg_store_t *store, const char *key, uint64_t phi_add
     h.addr_lo     = _ADDR_LO(phi_addr);
     h.addr_hi     = _ADDR_HI(phi_addr);
     h.payload_len = (uint32_t)enc_len;
-    h.timestamp   = _now_ms();
+    if (store->batch == 0) h.timestamp = _now_ms();
+    else { if (!store->_stmt_ts) store->_stmt_ts = _now_ms(); h.timestamp = store->_stmt_ts; }   /* one time per statement */
     memcpy(at, &h, sizeof h);
 
     int rc;
@@ -1329,7 +1345,7 @@ int zchg_store_seal_state(const zchg_store_t *store) {
     return ((const _seal_t *)store->_seal)->bad ? -1 : 1;
 }
 
-void zchg_store_batch_begin(zchg_store_t *store) { if (store) store->batch++; }
+void zchg_store_batch_begin(zchg_store_t *store) { if (store) { if (!store->batch) store->_stmt_ts = 0; store->batch++; } }
 
 int zchg_store_batch_end(zchg_store_t *store) {
     if (!store || store->batch == 0) return -1;

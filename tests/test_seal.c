@@ -115,7 +115,7 @@ int main(void) {
 
     /* 5. two seal slots: a torn newest seal falls back to the one before it */
     char sp[512]; snprintf(sp, sizeof sp, "%s/seal.hdgl", DIR_);
-    size_t slot = 8 + 8 + 4 + 8 * 8 + 20;
+    size_t slot = 8 + 8 + 4 + 8 * 8 + 20 + 8;
     CHECK(fsize(sp) == (off_t)(2 * slot), "seal file holds two slots");
     unsigned char sl[2][200]; int fd = open(sp, O_RDONLY);
     CHECK(pread(fd, sl, 2 * slot, 0) == (ssize_t)(2 * slot), "read slots"); close(fd);
@@ -123,7 +123,17 @@ int main(void) {
     uint64_t g0, g1; memcpy(&g0, (unsigned char *)sl + 8, 8); memcpy(&g1, (unsigned char *)sl + slot + 8, 8);
     CHECK(g0 + 1 == g1 || g1 + 1 == g0, "slots hold consecutive generations");
     off_t newest = (g1 > g0) ? (off_t)slot : 0;
-    flip(sp, newest + (off_t)slot - 1);                        /* tear the newest seal's signature */
+    /* an altered byte in the last statement's frames: refused, not rolled back */
+    {
+        int big = biggest_strand(); strand_path(p, sizeof p, big);
+        off_t last = fsize(p) - 3;
+        flip(p, last);
+        CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == -1 && count_live(&st) == 0, "altered last statement: refused");
+        zchg_store_close(&st);
+        CHECK(fsize(p) == last + 3, "altered last statement: nothing cut");
+        flip(p, last);
+    }
+    flip(sp, newest + (off_t)slot - 12);                       /* tear the newest seal (its signature bytes) */
     CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == 1, "torn newest seal: older seal matches");
     CHECK(count_live(&st) == 608, "torn newest seal: only the last statement is lost");
     zchg_store_close(&st);

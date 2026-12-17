@@ -166,6 +166,7 @@ typedef struct {
     /* Internal write-coalescing buffers (opaque to callers) */
     void                   *_wbuf;          /* _strand_wbuf_t[], strand_count */
     uint32_t                batch;          /* v0.3: >0 = hold frames until zchg_store_batch_end */
+    uint64_t                _stmt_ts;       /* v0.3: one time for every frame of a statement */
 
     /* v0.3: one row list per record_type, so a type scan touches only its rows */
     void                   *_types;         /* _type_list_t[], _ntypes entries */
