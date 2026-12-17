@@ -82,7 +82,52 @@
 %define Q_RIXCAP   (Q + 8352)
 %define Q_RIXV     (Q + 8360)   ; byte: Q_ROWS came from the snapshot Q_SNAP, rows in Q_RIX
 %define Q_SNAP     (Q + 8368)
-%define Q_SZ       8376
+%define Q_PSTMT    (Q + 8376)   ; the prepared statement whose bindings '?' reads
+%define Q_PIX      (Q + 8384)   ; the next '?'
+%define Q_CAP      (Q + 8392)   ; a prepared statement taking a SELECT's rows (no output)
+%define Q_LASTPAR  (Q + 8400)   ; the '?' the last value came from, -1 = a literal
+%define Q_SREC     (Q + 8408)   ; the statement table's schema record
+%define Q_PFREE    (Q + 8416)   ; finished prepared statements, to reuse
+%define Q_WPAR     (Q + 8424)   ; the '?' of WHERE's value, -1 = none
+%define Q_COLLPK   (Q + 8432)   ; byte: the rows came from one primary-key probe
+%define Q_EMSG     (Q + 8440)   ; the last error, NUL-terminated (256)
+%define Q_PIX0     (Q + 8696)   ; the next '?' where VALUES starts (both passes read them)
+%define Q_SZ       8704
+
+; prepared statement
+%define PMAX       32
+%define ST_H       0
+%define ST_TEXT    8
+%define ST_TCAP    16
+%define ST_NPAR    24           ; u32
+%define ST_STATE   28           ; u32: 0 ready, 1 rows, 2 done, 3 finalized
+%define ST_NEXT    32
+%define ST_POS     40
+%define ST_BIND    48           ; PMAX x 24: value slots (as Q_VALS)
+%define ST_PB      816          ; PMAX x 16: each bound text's own buffer, cap
+%define ST_ROWS    1328
+%define ST_RCAP    1336
+%define ST_RN      1344
+%define ST_KIND    1352         ; 0 no rows, 1 rows, 2 COUNT(*)
+%define ST_COUNT   1360
+%define ST_NCOL    1368
+%define ST_SELC    1376         ; 16 x 4
+%define ST_CN      1440         ; 16 x 16: column name, length
+%define ST_LANE    1696         ; 1 = key lane (SELECT ... WHERE pk = ?)
+%define ST_LPAR    1704
+%define ST_ENTRY   1712
+%define ST_SREC    1720
+%define ST_TXT     1728         ; column text handed out
+%define ST_TXCAP   1736
+%define ST_VMUT    1744         ; H_MUT + 1 when the lane last checked the schema
+%define ST_FROW    1752         ; the row whose columns ST_FCOL holds (-1 none)
+%define ST_FCOL    1760         ; 16 x 32: raw value ptr, raw length (0 NULL), text offset, text length
+%define ST_VTCN    2272         ; Q_TCN then (no schema cache entry reused since)
+%define ST_TNL     2280         ; the table name's length
+%define ST_SIZE    2288
+
+%define SQLITE_ROW  100
+%define SQLITE_DONE 101
 
 ; table cache entry
 %define TC_MAX     16
@@ -444,6 +489,34 @@
     push r12
     mov  r12, rdi
     mov  rax, [rbx + Q_TTYP]
+    cmp  rax, 4
+    jne  .qv_lit
+    mov  rcx, [rbx + Q_TOK]
+    cmp  byte [rcx], '?'
+    jne  .qv_bad
+    mov  rcx, [rbx + Q_PSTMT]           ; '?': the bound value
+    test rcx, rcx
+    jz   .qv_nopar
+    mov  rax, [rbx + Q_PIX]
+    cmp  eax, [rcx + ST_NPAR]
+    jae  .qv_nopar
+    inc  qword [rbx + Q_PIX]
+    mov  [rbx + Q_LASTPAR], rax
+    imul rax, rax, V_SZ
+    lea  rsi, [rcx + ST_BIND + rax]
+    mov  rax, [rsi]
+    mov  [r12], rax
+    mov  rax, [rsi + 8]
+    mov  [r12 + 8], rax
+    mov  rax, [rsi + 16]
+    mov  [r12 + 16], rax
+    jmp  .qv_next
+.qv_nopar:
+    pop  r12
+    lea  rsi, [.q_e_param]
+    mov  rdx, 0
+    jmp  .q_fail
+.qv_lit:
     cmp  rax, 2
     je   .qv_int
     cmp  rax, 3
@@ -649,9 +722,10 @@
     call .jb_c
     jmp  .js_l
 .js_ctl:
-    mov  ecx, eax
+    push rax                            ; the character (.jb_c keeps no rcx)
     mov  al, '\'
     call .jb_c
+    mov  ecx, [rsp]
     mov  al, 'n'
     cmp  ecx, 10
     je   .js_c1
@@ -661,8 +735,7 @@
     mov  al, 't'
     cmp  ecx, 9
     je   .js_c1
-    push rcx                            ; \u00XX
-    mov  al, 'u'
+    mov  al, 'u'                        ; \u00XX
     call .jb_c
     mov  al, '0'
     call .jb_c
@@ -672,10 +745,11 @@
     shr  eax, 4
     call .q_hexd
     call .jb_c
-    pop  rax
+    mov  eax, [rsp]
     and  eax, 15
     call .q_hexd
 .js_c1:
+    pop  rcx
     call .jb_c
     jmp  .js_l
 .js_d:
@@ -951,6 +1025,7 @@
     cmp  byte [rax + R_DEL], 0
     jne  .sc_no
     mov  r12, rax                       ; the schema record
+    mov  [rbx + Q_SREC], rax
     call .tc_find                       ; rax = entry or 0
     test rax, rax
     jz   .sc_parse
@@ -1971,6 +2046,7 @@
 ; .q_where  rbx = H     [WHERE col = v] -> Q_WCOL / Q_WVAL
 .q_where:
     mov  dword [rbx + Q_WCOL], -1
+    mov  qword [rbx + Q_WPAR], -1
     lea  rdi, [.q_k_where]
     call .q_kw
     jne  .wh_r
@@ -1980,8 +2056,11 @@
     mov  [rbx + Q_WCOL], eax
     mov  al, '='
     call .q_wantm
+    mov  qword [rbx + Q_LASTPAR], -1
     lea  rdi, [rbx + Q_WVAL]
     call .q_value
+    mov  rax, [rbx + Q_LASTPAR]
+    mov  [rbx + Q_WPAR], rax
 .wh_r:
     ret
 
@@ -2031,12 +2110,14 @@
     push r12
     mov  qword [rbx + Q_RN], 0
     mov  byte [rbx + Q_RIXV], 0
+    mov  byte [rbx + Q_COLLPK], 0
     ; WHERE on the primary key: one probe
     mov  eax, [rbx + Q_WCOL]
     cmp  eax, -1
     je   .co_scan
     cmp  eax, [rbx + Q_PK]
     jne  .co_scan
+    mov  byte [rbx + Q_COLLPK], 1
     lea  rdi, [rbx + Q_WVAL]
     call .q_pktext
     test rsi, rsi
@@ -2548,11 +2629,15 @@
     mov  [rbx + Q_STMT], rax
     mov  qword [rbx + Q_RID0], 0
     mov  byte [rbx + Q_RID0K], 0
+    mov  rax, [rbx + Q_PIX]
+    mov  [rbx + Q_PIX0], rax
     mov  dword [rbx + Q_NPH], 0
     mov  r15d, 0                        ; pass 0 checks every row, pass 1 writes them
 .in_pass:
     mov  rax, [rbx + Q_STMT]
     mov  [rbx + Q_P], rax
+    mov  rax, [rbx + Q_PIX0]
+    mov  [rbx + Q_PIX], rax
     mov  rax, [rbx + Q_RID0]
     mov  [rbx + Q_RID], rax
     mov  al, [rbx + Q_RID0K]
@@ -3051,6 +3136,12 @@
     cmp  dword [rbx + Q_SELN], -1
     jne  .se_rows
 .se_cnt:
+    cmp  qword [rbx + Q_CAP], 0         ; a prepared statement takes the number
+    je   .se_cnt_out
+    mov  eax, 2
+    call .p_capture
+    jmp  .st_done
+.se_cnt_out:
     mov  rax, [rbx + Q_RN]
     call .q_itoa
     mov  rdi, rbx
@@ -3079,6 +3170,12 @@
     mov  rdx, [rbx + Q_TNAME]
     jmp  .q_fail
 .se_rows:
+    cmp  qword [rbx + Q_CAP], 0         ; a prepared statement takes the rows
+    je   .se_rows_out
+    mov  eax, 1
+    call .p_capture
+    jmp  .st_done
+.se_rows_out:
     mov  r12, 0
 .se_r:
     cmp  r12, [rbx + Q_RN]
@@ -3300,6 +3397,947 @@
     call .q_end
     jmp  .st_done
 
+; ════════════════════════════════════════════════════════════════════════════
+; PREPARED STATEMENTS  (the sqlite3 shape: prepare, bind, step, column, reset, finalize)
+; ════════════════════════════════════════════════════════════════════════════
+; .p_capture  rbx = H, eax = 1 rows / 2 COUNT(*)    a SELECT's answer into Q_CAP
+.p_capture:
+    push r12
+    push r13
+    mov  r12, [rbx + Q_CAP]
+    mov  [r12 + ST_KIND], rax
+    cmp  eax, 2
+    jne  .pc_rows
+    mov  rax, [rbx + Q_RN]
+    mov  [r12 + ST_COUNT], rax
+    mov  qword [r12 + ST_RN], 1
+    mov  qword [r12 + ST_NCOL], 1
+    lea  rax, [.q_s_count]
+    mov  [r12 + ST_CN], rax
+    mov  qword [r12 + ST_CN + 8], 8
+    mov  qword [r12 + ST_LANE], 0
+    jmp  .pc_r
+.pc_rows:
+    mov  rax, [rbx + Q_RN]              ; the records
+    cmp  rax, [r12 + ST_RCAP]
+    jbe  .pc_fit
+    lea  rsi, [rax*8 + 64]
+    shl  rsi, 1
+    mov  rdi, rbx
+    call .hz_alloc
+    test rax, rax
+    jz   .pc_r
+    mov  [r12 + ST_ROWS], rax
+    mov  rax, [rbx + Q_RN]
+    lea  rax, [rax*2 + 16]
+    mov  [r12 + ST_RCAP], rax
+.pc_fit:
+    mov  rcx, [rbx + Q_RN]
+    mov  [r12 + ST_RN], rcx
+    mov  rsi, [rbx + Q_ROWS]
+    mov  rdi, [r12 + ST_ROWS]
+    shl  rcx, 3
+    rep  movsb
+    movsxd rax, dword [rbx + Q_SELN]    ; the columns
+    test rax, rax
+    jns  .pc_n
+    mov  eax, 0
+.pc_n:
+    mov  [r12 + ST_NCOL], rax
+    mov  ecx, 0
+.pc_c:
+    cmp  rcx, rax
+    jae  .pc_lane
+    mov  edx, [rbx + Q_SELC + rcx*4]
+    mov  [r12 + ST_SELC + rcx*4], edx
+    imul rdx, rdx, C_SZ
+    mov  r8, [rbx + Q_COLS + rdx]
+    mov  r9, [rbx + Q_COLS + rdx + 8]
+    mov  r10, rcx
+    shl  r10, 4
+    mov  [r12 + ST_CN + r10], r8
+    mov  [r12 + ST_CN + r10 + 8], r9
+    inc  rcx
+    jmp  .pc_c
+.pc_lane:                               ; SELECT ... WHERE pk = ?: the key lane next time
+    mov  qword [r12 + ST_LANE], 0
+    cmp  byte [rbx + Q_COLLPK], 0
+    je   .pc_r
+    cmp  qword [rbx + Q_WPAR], 0
+    jl   .pc_r
+    cmp  qword [rbx + Q_CUR], 0
+    je   .pc_r
+    mov  rax, [rbx + Q_WPAR]
+    mov  [r12 + ST_LPAR], rax
+    mov  rax, [rbx + Q_CUR]
+    mov  [r12 + ST_ENTRY], rax
+    mov  rax, [rbx + Q_SREC]
+    mov  [r12 + ST_SREC], rax
+    mov  qword [r12 + ST_LANE], 1
+.pc_r:
+    pop  r13
+    pop  r12
+    ret
+
+; .hz_prepare  rdi = H, rsi = SQL text -> rax = statement (0: out of memory)
+;   nothing runs until the first step; '?' marks a value bound later (1, 2, ...)
+.hz_prepare:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub  rsp, 8
+    mov  rbx, rdi
+    mov  r13, rsi
+    mov  rdi, rsi
+    mov  rsi, 1 << 30
+    call .hz_strnlen
+    mov  r14, rax                       ; length
+    lea  r8, [rbx + Q_PFREE]            ; a finished one with room for the text
+.pp_f:
+    mov  r12, [r8]
+    test r12, r12
+    jz   .pp_new
+    lea  rax, [r14 + 1]
+    cmp  rax, [r12 + ST_TCAP]
+    jbe  .pp_take
+    lea  r8, [r12 + ST_NEXT]
+    jmp  .pp_f
+.pp_take:
+    mov  rax, [r12 + ST_NEXT]
+    mov  [r8], rax
+    jmp  .pp_init
+.pp_new:
+    mov  rdi, rbx
+    mov  esi, ST_SIZE
+    call .hz_alloc
+    test rax, rax
+    jz   .pp_fail
+    mov  r12, rax
+    mov  rdi, rax
+    mov  ecx, ST_SIZE
+    mov  al, 0
+    rep  stosb
+    lea  rsi, [r14 + 64]
+    mov  rdi, rbx
+    call .hz_alloc
+    test rax, rax
+    jz   .pp_fail
+    mov  [r12 + ST_TEXT], rax
+    lea  rax, [r14 + 64]
+    mov  [r12 + ST_TCAP], rax
+.pp_init:
+    mov  [r12 + ST_H], rbx
+    mov  rdi, [r12 + ST_TEXT]
+    mov  rsi, r13
+    lea  rcx, [r14 + 1]
+    rep  movsb
+    mov  dword [r12 + ST_STATE], 0
+    mov  qword [r12 + ST_POS], -1
+    mov  qword [r12 + ST_RN], 0
+    mov  qword [r12 + ST_KIND], 0
+    mov  qword [r12 + ST_NCOL], 0
+    mov  qword [r12 + ST_LANE], 0
+    mov  qword [r12 + ST_VMUT], 0
+    mov  qword [r12 + ST_FROW], -1
+    lea  rdi, [r12 + ST_BIND]           ; every value NULL until bound
+    mov  ecx, PMAX
+.pp_b:
+    mov  qword [rdi], T_NULL
+    add  rdi, V_SZ
+    dec  ecx
+    jnz  .pp_b
+    mov  rsi, [r12 + ST_TEXT]           ; count the '?' outside 'text'
+    mov  ecx, 0
+.pp_q:
+    mov  al, [rsi]
+    inc  rsi
+    test al, al
+    jz   .pp_qd
+    cmp  al, 0x27
+    jne  .pp_q1
+.pp_qs:
+    mov  al, [rsi]
+    test al, al
+    jz   .pp_qd
+    inc  rsi
+    cmp  al, 0x27
+    jne  .pp_qs
+    jmp  .pp_q
+.pp_q1:
+    cmp  al, '?'
+    jne  .pp_q
+    inc  ecx
+    jmp  .pp_q
+.pp_qd:
+    cmp  ecx, PMAX
+    jbe  .pp_np
+    mov  ecx, PMAX
+.pp_np:
+    mov  [r12 + ST_NPAR], ecx
+    mov  rax, r12
+    jmp  .pp_r
+.pp_fail:
+    mov  eax, 0
+.pp_r:
+    add  rsp, 8
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  rbx
+    ret
+
+; .hz_bind_int  rdi = statement, esi = n (from 1), rdx = value -> eax 0 / 25 (range)
+.hz_bind_int:
+    dec  esi
+    cmp  esi, [rdi + ST_NPAR]
+    jae  .pb_range
+    imul rax, rsi, V_SZ
+    mov  qword [rdi + ST_BIND + rax], T_INT
+    mov  [rdi + ST_BIND + rax + 8], rdx
+    mov  eax, 0
+    ret
+.pb_range:
+    mov  eax, 25
+    ret
+; .hz_bind_null  rdi = statement, esi = n
+.hz_bind_null:
+    dec  esi
+    cmp  esi, [rdi + ST_NPAR]
+    jae  .pb_range
+    imul rax, rsi, V_SZ
+    mov  qword [rdi + ST_BIND + rax], T_NULL
+    mov  eax, 0
+    ret
+; .hz_bind_text  rdi = statement, esi = n, rdx = bytes, rcx = length
+;   kept in the statement's own buffer, written as SQL text is ('' for ')
+.hz_bind_text:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov  r12, rdi
+    mov  rbx, [rdi + ST_H]
+    dec  esi
+    cmp  esi, [r12 + ST_NPAR]
+    jae  .bt_range
+    mov  r13d, esi
+    mov  r14, rdx
+    mov  r15, rcx
+    mov  rax, r13                       ; room: twice the length at most
+    shl  rax, 4
+    lea  rax, [r12 + ST_PB + rax]
+    lea  rdx, [r15*2 + 1]
+    cmp  rdx, [rax + 8]
+    jbe  .bt_fit
+    push rax
+    lea  rsi, [r15*2 + 32]
+    mov  rdi, rbx
+    call .hz_alloc
+    mov  rdx, rax
+    pop  rax
+    test rdx, rdx
+    jz   .bt_nomem
+    mov  [rax], rdx
+    lea  rdx, [r15*2 + 32]
+    mov  [rax + 8], rdx
+.bt_fit:
+    mov  rdi, [rax]
+    mov  r8, rdi
+    mov  rsi, r14
+    mov  rcx, r15
+.bt_c:
+    test rcx, rcx
+    jz   .bt_d
+    mov  al, [rsi]
+    mov  [rdi], al
+    inc  rdi
+    cmp  al, 0x27
+    jne  .bt_n
+    mov  [rdi], al
+    inc  rdi
+.bt_n:
+    inc  rsi
+    dec  rcx
+    jmp  .bt_c
+.bt_d:
+    imul rax, r13, V_SZ
+    mov  qword [r12 + ST_BIND + rax], T_TEXT
+    mov  [r12 + ST_BIND + rax + 8], r8
+    sub  rdi, r8
+    mov  [r12 + ST_BIND + rax + 16], rdi
+    mov  eax, 0
+    jmp  .bt_r
+.bt_nomem:
+    mov  eax, 7
+    jmp  .bt_r
+.bt_range:
+    mov  eax, 25
+.bt_r:
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  rbx
+    ret
+
+; .hz_step  rdi = statement -> eax 100 a row / 101 done / 1 error (hz_errmsg)
+.hz_step:
+    push rbx
+    push r12
+    push r13
+    mov  r12, rdi
+    mov  rbx, [rdi + ST_H]
+    mov  eax, [r12 + ST_STATE]
+    cmp  eax, 1
+    je   .sp_next
+    cmp  eax, 0
+    jne  .sp_done
+    cmp  qword [r12 + ST_LANE], 1
+    jne  .sp_run
+    call .p_lane                        ; SELECT ... WHERE pk = ?: one probe, no parsing
+    test eax, eax
+    jnz  .sp_rows
+.sp_run:
+    mov  qword [r12 + ST_KIND], 0
+    mov  qword [r12 + ST_RN], 0
+    mov  [rbx + Q_PSTMT], r12
+    mov  [rbx + Q_CAP], r12
+    mov  qword [rbx + Q_PIX], 0
+    mov  rdi, rbx
+    mov  rsi, [r12 + ST_TEXT]
+    call .hz_sql_exec
+    mov  qword [rbx + Q_PSTMT], 0
+    mov  qword [rbx + Q_CAP], 0
+    test eax, eax
+    jnz  .sp_err
+    cmp  qword [r12 + ST_KIND], 0
+    je   .sp_done
+.sp_rows:
+    mov  dword [r12 + ST_STATE], 1
+    mov  qword [r12 + ST_POS], -1
+.sp_next:
+    mov  qword [r12 + ST_FROW], -1
+    inc  qword [r12 + ST_POS]
+    mov  rax, [r12 + ST_POS]
+    cmp  rax, [r12 + ST_RN]
+    jae  .sp_done
+    mov  eax, SQLITE_ROW
+    jmp  .sp_r
+.sp_err:
+    mov  dword [r12 + ST_STATE], 2
+    mov  eax, 1
+    jmp  .sp_r
+.sp_done:
+    mov  dword [r12 + ST_STATE], 2
+    mov  eax, SQLITE_DONE
+.sp_r:
+    pop  r13
+    pop  r12
+    pop  rbx
+    ret
+
+; .p_lane  rbx = H, r12 = statement -> eax 1 done (rows in the statement) / 0 run it in full
+;   the plan holds while the table's schema record still says what it said
+.p_lane:
+    push r13
+    push r14
+    mov  r13, [r12 + ST_ENTRY]
+    mov  r14, [r12 + ST_SREC]
+    mov  rax, [rbx + H_MUT]             ; nothing written and no cache entry reused
+    inc  rax                            ;   since the last check: the schema is the one seen
+    cmp  rax, [r12 + ST_VMUT]
+    jne  .pl_chk
+    mov  rax, [rbx + Q_TCN]
+    cmp  rax, [r12 + ST_VTCN]
+    je   .pl_ok
+.pl_chk:
+    cmp  byte [r14 + R_DEL], 0
+    jne  .pl_no
+    mov  ecx, [r14 + R_JLEN]
+    cmp  rcx, [r13 + E_JLEN]
+    jne  .pl_no
+    mov  rsi, [r14 + R_JSON]
+    mov  rdi, [r13 + E_JSON]
+    repe cmpsb
+    jne  .pl_no
+    mov  rdi, r13
+    mov  esi, 32
+    call .hz_strnlen
+    mov  [r12 + ST_TNL], rax
+    mov  rax, [rbx + H_MUT]
+    inc  rax
+    mov  [r12 + ST_VMUT], rax
+    mov  rax, [rbx + Q_TCN]
+    mov  [r12 + ST_VTCN], rax
+.pl_ok:
+    mov  [rbx + Q_TNAME], r13           ; the table, as the entry names it
+    mov  rax, [r12 + ST_TNL]
+    mov  [rbx + Q_TNLEN], rax
+    mov  qword [r12 + ST_RN], 0
+    mov  qword [r12 + ST_KIND], 1
+    mov  rax, [r12 + ST_LPAR]
+    imul rax, rax, V_SZ
+    lea  rdi, [r12 + ST_BIND + rax]
+    call .q_pktext
+    test rsi, rsi
+    jz   .pl_yes                        ; NULL: no row
+    mov  rdx, rsi
+    mov  r8, rcx
+    mov  rsi, [rbx + Q_TNAME]
+    mov  rcx, [rbx + Q_TNLEN]
+    call .q_key
+    mov  rdi, rax
+    call .hz_key_phi
+    mov  rdi, rbx
+    mov  rsi, rax
+    call .hz_find
+    test rax, rax
+    jz   .pl_yes
+    cmp  byte [rax + R_DEL], 0
+    jne  .pl_yes
+    cmp  qword [r12 + ST_RCAP], 0
+    jne  .pl_room
+    push rax
+    push rax
+    mov  rdi, rbx
+    mov  esi, 64
+    call .hz_alloc
+    mov  rdx, rax
+    pop  rax
+    pop  rax
+    test rdx, rdx
+    jz   .pl_no
+    mov  [r12 + ST_ROWS], rdx
+    mov  qword [r12 + ST_RCAP], 8
+.pl_room:
+    mov  rdx, [r12 + ST_ROWS]
+    mov  [rdx], rax
+    mov  qword [r12 + ST_RN], 1
+.pl_yes:
+    mov  eax, 1
+    jmp  .pl_r
+.pl_no:
+    mov  qword [r12 + ST_LANE], 0
+    mov  eax, 0
+.pl_r:
+    pop  r14
+    pop  r13
+    ret
+
+; .hz_sreset  rdi = statement    run again on the next step (bindings stay)
+.hz_sreset:
+    mov  dword [rdi + ST_STATE], 0
+    mov  qword [rdi + ST_POS], -1
+    mov  eax, 0
+    ret
+; .hz_finalize  rdi = statement    done with it (kept for the next prepare)
+.hz_finalize:
+    test rdi, rdi
+    jz   .fz_r
+    mov  dword [rdi + ST_STATE], 3
+    mov  rax, [rdi + ST_H]
+    mov  rcx, [rax + Q_PFREE]
+    mov  [rdi + ST_NEXT], rcx
+    mov  [rax + Q_PFREE], rdi
+.fz_r:
+    mov  eax, 0
+    ret
+; .hz_bind_count  rdi = statement -> eax
+.hz_bind_count:
+    mov  eax, [rdi + ST_NPAR]
+    ret
+; .hz_column_count  rdi = statement -> eax
+.hz_column_count:
+    mov  rax, [rdi + ST_NCOL]
+    ret
+; .hz_column_name  rdi = statement, esi = column (from 0) -> rax name (not NUL-terminated), [rdx] = length
+.hz_column_name:
+    mov  r8, rdx
+    mov  eax, 0
+    cmp  rsi, [rdi + ST_NCOL]
+    jae  .cn_r
+    shl  rsi, 4
+    mov  rax, [rdi + ST_CN + rsi + 8]
+    test r8, r8
+    jz   .cn_nl
+    mov  [r8], rax
+.cn_nl:
+    mov  rax, [rdi + ST_CN + rsi]
+.cn_r:
+    ret
+
+; .p_tok  rdi = statement, esi = column -> rax = the JSON value, rdx = length (0: NULL / none)
+.p_tok:
+    mov  eax, 0
+    mov  edx, 0
+    cmp  dword [rdi + ST_STATE], 1
+    jne  .ptk_r
+    cmp  rsi, [rdi + ST_NCOL]
+    jae  .ptk_r
+    push rsi
+    push rdi
+    call .p_row
+    pop  rdi
+    pop  rsi
+    shl  rsi, 5
+    mov  rax, [rdi + ST_FCOL + rsi]
+    mov  rdx, [rdi + ST_FCOL + rsi + 8]
+.ptk_r:
+    ret
+
+; .p_row  rdi = statement on a row: its selected columns found in one pass over
+;   the row's JSON, and unescaped once into the statement's text buffer, where
+;   they stay until the next step (as sqlite3_column_text's do)
+.p_row:
+    mov  rax, [rdi + ST_POS]
+    cmp  rax, [rdi + ST_FROW]
+    jne  .pr_go
+    ret
+.pr_go:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    mov  r15, rdi
+    mov  [r15 + ST_FROW], rax
+    mov  rbx, [r15 + ST_NCOL]
+    mov  ecx, 0
+.pr_z:
+    cmp  rcx, rbx
+    jae  .pr_z9
+    mov  rdx, rcx
+    shl  rdx, 5
+    mov  qword [r15 + ST_FCOL + rdx], 0
+    mov  qword [r15 + ST_FCOL + rdx + 8], 0
+    inc  rcx
+    jmp  .pr_z
+.pr_z9:
+    cmp  qword [r15 + ST_KIND], 1
+    jne  .pr_done
+    mov  rcx, [r15 + ST_ROWS]
+    mov  r8, [rcx + rax*8]              ; the record
+    mov  r12, [r8 + R_JSON]
+    mov  r13d, [r8 + R_JLEN]
+    add  r13, r12                       ; end
+    mov  r14d, 0                        ; columns found so far
+.pr_scan:
+    cmp  r12, r13
+    jae  .pr_found
+    cmp  byte [r12], '"'
+    je   .pr_key
+    inc  r12
+    jmp  .pr_scan
+.pr_key:
+    inc  r12                            ; a key: "name":
+    mov  rsi, r12
+    mov  r8d, 0                         ; its value, once found
+    mov  r9d, 0
+.pr_c:                                  ; which selected columns name this key
+    cmp  r9, rbx
+    jae  .pr_kd
+    mov  r10, r9
+    shl  r10, 4
+    mov  rcx, [r15 + ST_CN + r10 + 8]
+    lea  rax, [rsi + rcx]
+    cmp  rax, r13
+    jae  .pr_cn
+    cmp  byte [rax], '"'
+    jne  .pr_cn
+    mov  r11, [r15 + ST_CN + r10]
+    mov  edx, 0
+.pr_cc:
+    cmp  rdx, rcx
+    jae  .pr_hit
+    mov  al, [rsi + rdx]
+    cmp  al, [r11 + rdx]
+    jne  .pr_cn
+    inc  rdx
+    jmp  .pr_cc
+.pr_hit:
+    mov  r10, r9
+    shl  r10, 5
+    cmp  qword [r15 + ST_FCOL + r10], 0  ; the first one wins
+    jne  .pr_cn
+    test r8, r8
+    jnz  .pr_set
+    lea  rdi, [rsi + rcx + 2]           ; past '":'
+    mov  r12, rdi
+    call .q_jskip                       ; r12 -> past the value
+    mov  r8, rdi
+    mov  rbp, r12
+    sub  rbp, rdi
+    cmp  rbp, 4                         ; null is NULL
+    jne  .pr_set
+    cmp  dword [rdi], 'null'
+    jne  .pr_set
+    mov  ebp, 0
+.pr_set:
+    mov  [r15 + ST_FCOL + r10], r8
+    mov  [r15 + ST_FCOL + r10 + 8], rbp
+    inc  r14
+.pr_cn:
+    inc  r9
+    jmp  .pr_c
+.pr_kd:
+    cmp  r14, rbx                       ; all found: the rest of the row is not read
+    jae  .pr_found
+    test r8, r8
+    jnz  .pr_next
+    mov  r12, rsi                       ; not selected: past the key and its value
+.pr_ke:
+    cmp  r12, r13
+    jae  .pr_found
+    mov  al, [r12]
+    inc  r12
+    cmp  al, '\'
+    jne  .pr_kq
+    inc  r12
+    jmp  .pr_ke
+.pr_kq:
+    cmp  al, '"'
+    jne  .pr_ke
+    inc  r12                            ; past ':'
+    call .q_jskip
+.pr_next:
+    cmp  r12, r13                       ; past the ',' to the next key
+    jae  .pr_found
+    cmp  byte [r12], '"'
+    je   .pr_key
+    inc  r12
+    jmp  .pr_next
+.pr_found:                              ; room for them all, then unescape each
+    lea  rsi, [rbx + 1]
+    mov  ecx, 0
+.pr_s:
+    cmp  rcx, rbx
+    jae  .pr_s9
+    mov  rdx, rcx
+    shl  rdx, 5
+    add  rsi, [r15 + ST_FCOL + rdx + 8]
+    inc  rcx
+    jmp  .pr_s
+.pr_s9:
+    cmp  rsi, [r15 + ST_TXCAP]
+    jbe  .pr_fit
+    add  rsi, rsi
+    add  rsi, 64
+    mov  r14, rsi
+    mov  rdi, [r15 + ST_H]
+    call .hz_alloc
+    test rax, rax
+    jz   .pr_oom
+    mov  [r15 + ST_TXT], rax
+    mov  [r15 + ST_TXCAP], r14
+.pr_fit:
+    mov  rdi, [r15 + ST_TXT]
+    mov  r9d, 0
+.pr_d:
+    cmp  r9, rbx
+    jae  .pr_done
+    mov  r10, r9
+    shl  r10, 5
+    mov  rcx, [r15 + ST_FCOL + r10 + 8]
+    test rcx, rcx
+    jz   .pr_dn
+    mov  rsi, [r15 + ST_FCOL + r10]
+    mov  r14, rdi                       ; this column's text starts here
+    cmp  byte [rsi], '"'
+    jne  .pr_cp
+    inc  rsi
+    sub  rcx, 2
+    call .p_unesc
+    jmp  .pr_end
+.pr_cp:
+    rep  movsb
+.pr_end:
+    mov  byte [rdi], 0
+    mov  rax, r14
+    sub  rax, [r15 + ST_TXT]
+    mov  [r15 + ST_FCOL + r10 + 16], rax
+    mov  rax, rdi
+    sub  rax, r14
+    mov  [r15 + ST_FCOL + r10 + 24], rax
+    inc  rdi
+.pr_dn:
+    inc  r9
+    jmp  .pr_d
+.pr_oom:                                ; no room: every column NULL
+    mov  ecx, 0
+.pr_o:
+    cmp  rcx, rbx
+    jae  .pr_done
+    mov  rdx, rcx
+    shl  rdx, 5
+    mov  qword [r15 + ST_FCOL + rdx + 8], 0
+    inc  rcx
+    jmp  .pr_o
+.pr_done:
+    pop  rbp
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  rbx
+    ret
+
+; .p_unesc  rsi = JSON string body, rcx = its length, rdi = out -> rdi past the text
+;   (r9, r10 kept)
+.p_unesc:
+.ue_u:
+    test rcx, rcx
+    jle  .ue_r
+    movzx eax, byte [rsi]
+    inc  rsi
+    dec  rcx
+    cmp  al, '\'
+    jne  .ue_put
+    movzx eax, byte [rsi]
+    inc  rsi
+    dec  rcx
+    cmp  al, 'n'
+    jne  .ue_e1
+    mov  al, 10
+    jmp  .ue_put
+.ue_e1:
+    cmp  al, 'r'
+    jne  .ue_e2
+    mov  al, 13
+    jmp  .ue_put
+.ue_e2:
+    cmp  al, 't'
+    jne  .ue_e3
+    mov  al, 9
+    jmp  .ue_put
+.ue_e3:
+    cmp  al, 'b'
+    jne  .ue_e4
+    mov  al, 8
+    jmp  .ue_put
+.ue_e4:
+    cmp  al, 'f'
+    jne  .ue_e5
+    mov  al, 12
+    jmp  .ue_put
+.ue_e5:
+    cmp  al, 'u'
+    jne  .ue_put                        ; \" \\ \/: the character itself
+    mov  edx, 0                         ; \uXXXX -> UTF-8
+    mov  r8d, 4
+.ue_h:
+    test rcx, rcx
+    jle  .ue_r
+    movzx eax, byte [rsi]
+    inc  rsi
+    dec  rcx
+    or   al, 0x20
+    sub  al, '0'
+    cmp  al, 9
+    jbe  .ue_hd
+    sub  al, 'a' - '0' - 10
+.ue_hd:
+    and  eax, 15
+    shl  edx, 4
+    or   edx, eax
+    dec  r8d
+    jnz  .ue_h
+    cmp  edx, 0x80
+    jae  .ue_u2
+    mov  [rdi], dl
+    inc  rdi
+    jmp  .ue_u
+.ue_u2:
+    cmp  edx, 0x800
+    jae  .ue_u3
+    mov  eax, edx
+    shr  eax, 6
+    or   al, 0xC0
+    mov  [rdi], al
+    mov  eax, edx
+    and  al, 0x3F
+    or   al, 0x80
+    mov  [rdi + 1], al
+    add  rdi, 2
+    jmp  .ue_u
+.ue_u3:
+    mov  eax, edx
+    shr  eax, 12
+    or   al, 0xE0
+    mov  [rdi], al
+    mov  eax, edx
+    shr  eax, 6
+    and  al, 0x3F
+    or   al, 0x80
+    mov  [rdi + 1], al
+    mov  eax, edx
+    and  al, 0x3F
+    or   al, 0x80
+    mov  [rdi + 2], al
+    add  rdi, 3
+    jmp  .ue_u
+.ue_put:
+    mov  [rdi], al
+    inc  rdi
+    jmp  .ue_u
+.ue_r:
+    ret
+
+; .hz_column_type  rdi = statement, esi = column -> eax 1 INTEGER, 2 FLOAT, 3 TEXT, 5 NULL
+.hz_column_type:
+    cmp  qword [rdi + ST_KIND], 2
+    je   .ct_int
+    call .p_tok
+    test rdx, rdx
+    jz   .ct_null
+    cmp  byte [rax], '"'
+    je   .ct_text
+.ct_num:                                ; a number: real if it has . e E
+    mov  cl, [rax]
+    cmp  cl, '.'
+    je   .ct_real
+    or   cl, 0x20
+    cmp  cl, 'e'
+    je   .ct_real
+    inc  rax
+    dec  rdx
+    jnz  .ct_num
+.ct_int:
+    mov  eax, 1
+    ret
+.ct_real:
+    mov  eax, 2
+    ret
+.ct_text:
+    mov  eax, 3
+    ret
+.ct_null:
+    mov  eax, 5
+    ret
+
+; .hz_column_int  rdi = statement, esi = column -> rax (text: its leading integer; NULL: 0)
+.hz_column_int:
+    cmp  qword [rdi + ST_KIND], 2
+    jne  .pci_t
+    mov  rax, [rdi + ST_COUNT]
+    ret
+.pci_t:
+    call .p_tok
+    test rdx, rdx
+    jz   .pci_0
+    cmp  byte [rax], '"'
+    jne  .pci_go
+    inc  rax
+    dec  rdx
+.pci_go:
+    mov  rsi, rax
+    lea  r9, [rax + rdx]
+    mov  eax, 0
+    mov  r8d, 0
+    cmp  rsi, r9
+    jae  .pci_s
+    cmp  byte [rsi], '-'
+    jne  .pci_l
+    mov  r8d, 1
+    inc  rsi
+.pci_l:
+    cmp  rsi, r9
+    jae  .pci_s
+    movzx ecx, byte [rsi]
+    sub  ecx, '0'
+    cmp  ecx, 9
+    ja   .pci_s
+    imul rax, rax, 10
+    add  rax, rcx
+    inc  rsi
+    jmp  .pci_l
+.pci_s:
+    test r8d, r8d
+    jz   .pci_r
+    neg  rax
+.pci_r:
+    ret
+.pci_0:
+    mov  eax, 0
+    ret
+
+; .hz_column_text  rdi = statement, esi = column, rdx = &length -> rax = UTF-8 text,
+;   NUL-terminated, in the statement's buffer until the next column call (NULL: 0)
+.hz_column_text:
+    push rbx
+    push r12
+    mov  r12, rdi
+    mov  rbx, [rdi + ST_H]
+    cmp  qword [r12 + ST_KIND], 2
+    je   .cx_cnt
+    mov  eax, 0
+    cmp  dword [r12 + ST_STATE], 1
+    jne  .cx_null
+    cmp  rsi, [r12 + ST_NCOL]
+    jae  .cx_null
+    push rdx
+    push rsi
+    call .p_row
+    pop  rsi
+    pop  rdx
+    shl  rsi, 5
+    cmp  qword [r12 + ST_FCOL + rsi + 8], 0
+    je   .cx_null
+    mov  rax, [r12 + ST_TXT]
+    add  rax, [r12 + ST_FCOL + rsi + 16]
+    mov  rcx, [r12 + ST_FCOL + rsi + 24]
+    test rdx, rdx
+    jz   .cx_r
+    mov  [rdx], rcx
+    jmp  .cx_r
+.cx_cnt:                                ; COUNT(*)
+    push rdx
+    mov  rax, [r12 + ST_COUNT]
+    call .q_itoa                        ; -> rsi, rcx
+    cmp  qword [r12 + ST_TXCAP], 32
+    jae  .cx_cf
+    push rsi
+    push rcx
+    mov  rdi, [r12 + ST_H]
+    mov  esi, 64
+    call .hz_alloc
+    pop  rcx
+    pop  rsi
+    test rax, rax
+    jz   .cx_cn
+    mov  [r12 + ST_TXT], rax
+    mov  qword [r12 + ST_TXCAP], 64
+.cx_cf:
+    mov  rdi, [r12 + ST_TXT]
+    mov  rdx, rcx
+    rep  movsb
+    mov  byte [rdi], 0
+    mov  rax, [r12 + ST_TXT]
+    pop  rcx
+    test rcx, rcx
+    jz   .cx_r
+    mov  [rcx], rdx
+    jmp  .cx_r
+.cx_cn:
+    pop  rdx
+    mov  eax, 0
+.cx_null:
+    mov  eax, 0
+    test rdx, rdx
+    jz   .cx_r
+    mov  qword [rdx], 0
+.cx_r:
+    pop  r12
+    pop  rbx
+    ret
+
+; .hz_errmsg  rdi = H -> rax = the last error (NUL-terminated, "" if none yet)
+.hz_errmsg:
+    lea  rax, [rdi + Q_EMSG]
+    ret
+
 ; ── run statements ─────────────────────────────────────────────────────────
 ; .hz_sql_exec  rdi = H, rsi = text     every ';'-separated statement -> eax 0 / -1
 .hz_sql_exec:
@@ -3420,24 +4458,53 @@
     ret
 
 .sql_error:
-    ; an error unwound the stack to Q_RET: show it, close what the statement opened
+    ; an error unwound the stack to Q_RET: keep it (hz_errmsg), show it unless a
+    ; prepared statement ran it, close what the statement opened
+    lea  rdi, [rbx + Q_EMSG]
+    lea  r8, [rbx + Q_EMSG + 255]
+    mov  rsi, [rbx + Q_ERR]
+.er_m:
+    mov  al, [rsi]
+    test al, al
+    jz   .er_md
+    cmp  rdi, r8
+    jae  .er_md
+    mov  [rdi], al
+    inc  rdi
+    inc  rsi
+    jmp  .er_m
+.er_md:
+    mov  rsi, [rbx + Q_TMP]             ; the detail
+    test rsi, rsi
+    jz   .er_z
+    mov  rcx, [rbx + Q_TMP + 8]
+.er_d:
+    test rcx, rcx
+    jz   .er_z
+    mov  al, [rsi]
+    cmp  rcx, -1                        ; -1: NUL-terminated
+    jne  .er_d1
+    test al, al
+    jz   .er_z
+    inc  rcx
+.er_d1:
+    cmp  rdi, r8
+    jae  .er_z
+    mov  [rdi], al
+    inc  rdi
+    inc  rsi
+    dec  rcx
+    jmp  .er_d
+.er_z:
+    mov  byte [rdi], 0
+    cmp  qword [rbx + Q_CAP], 0
+    jne  .er_close
     lea  rsi, [.q_m_error]
     mov  rdi, rbx
     call .q_outz
-    mov  rsi, [rbx + Q_ERR]
+    lea  rsi, [rbx + Q_EMSG]
     mov  rdi, rbx
     call .q_outz
-    mov  rsi, [rbx + Q_TMP]
-    test rsi, rsi
-    jz   .er_nl
-    mov  rcx, [rbx + Q_TMP + 8]
-    mov  rdi, rbx
-    cmp  rcx, -1
-    jne  .er_n
-    call .q_outz
-    jmp  .er_nl
-.er_n:
-    call .q_out
 .er_nl:
     mov  rdi, rbx
     call .q_nl
@@ -3506,6 +4573,8 @@
 .q_e_unique   db 'UNIQUE constraint failed: ',0
 .q_e_rows     db 'more than 512 rows in one INSERT here (the C build has no such limit)',0
 .q_e_raw      db 'a table with no CREATE TABLE (raw records) is read by the C build only: ',0
+.q_e_param    db 'a ? with no prepared statement to bind it',0
+.q_s_count    db 'COUNT(*)',0
 .q_e_keylong  db 'primary key too long',0
 .q_e_pkset    db 'SET on the primary key: DELETE and INSERT the row instead',0
 .q_e_unknown  db 'not a statement here: ',0

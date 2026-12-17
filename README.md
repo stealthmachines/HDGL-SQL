@@ -181,6 +181,7 @@ make test-seal     # one seal: tamper, wrong secret, crash tail, torn slot, olde
 make asm           # obj/hdgl_store_asm.o, the hand-written store + SQL subset (needs nasm)
 make test-asm      # asm store vs C store: byte-identical files, cross-open, tamper, crash
 make test-asm-sql  # asm SQL subset vs the C front end: same answers, same rows, same bytes
+make test-asm-prep # asm prepared statements (prepare/bind/step/column) vs C prepared, + speed
 make bench-asm     # raw store speed, asm vs C
 make metal-extract # ./hdgl_metal_extract: copy the store off an hdgl_router64 disk image
 make resign        # ./hdgl_resign
@@ -212,7 +213,7 @@ Plainly: key reads and writes are one hash probe plus an appended frame, and one
 
 `asm/hdgl_store.asm` (store core, one seal) and `asm/hdgl_sql.asm` (SQL subset, `%include`d by it) are hand-written x86-64 NASM. One source, two builds:
 
-- **Hosted** (`make asm`, `nasm -f elf64`): Linux syscalls only, no libc. Exports `hz_open`, `hz_put`, `hz_get`, `hz_del`, `hz_begin`/`hz_end`, `hz_each`, `hz_close` and `hz_sql(h, text)` (rows to stdout, `a|b|c` per line).
+- **Hosted** (`make asm`, `nasm -f elf64`): Linux syscalls only, no libc. Exports `hz_open`, `hz_put`, `hz_get`, `hz_del`, `hz_begin`/`hz_end`, `hz_each`, `hz_close`, `hz_sql(h, text)` (rows to stdout, `a|b|c` per line) and the prepared-statement calls below.
 - **Metal** (`nasm -f bin -D HZ_METAL`): a module for [hdgl_router64](https://github.com/stealthmachines/hdgl_router64) v0.4. `asm/metal/hdgl_router64-v0.4-sql.patch` adds the router side: an ATA PIO `.disk_write` (Seam 1) and `.disk_flush`, a 256-byte shell line, and a `sql` command that reads the module from disk sectors 2048+ into 0xF00000 on first use and jumps to it. The build step puts `hdgl_store.bin` at sector 2048 and makes the image 40 MiB.
 
 What the two builds do, checked rather than assumed:
@@ -231,7 +232,16 @@ What the two builds do, checked rather than assumed:
   | `SELECT name FROM u WHERE age = 42` (222 rows out) | 2.4 ms | 0.27 ms | asm ~9× |
   | one `UPDATE` by key, then that `COUNT` | 0.42 ms | 0.02 ms | asm ~20× |
 
-  Plainly: the asm side writes rows as `a|b` text to a buffer, the C side hands each row to a callback, so the row-output line mostly measures that. Prepared statements (`hdgl_prepare`) exist only in C and stay its fastest path for single-key reads (2.4 M q/s above). asm `SELECT` sorts its rows by key and has no `ORDER BY`, joins or aggregates beyond `COUNT(*)`.
+  Plainly: the asm side writes rows as `a|b` text to a buffer, the C side hands each row to a callback, so the row-output line mostly measures that. asm `SELECT` sorts its rows by key and has no `ORDER BY`, joins or aggregates beyond `COUNT(*)`.
+- **Prepared statements (asm), the sqlite3 shape.** `hz_prepare(h, sql)` → `hz_bind_int` / `hz_bind_text` / `hz_bind_null` (1-based, like `sqlite3_bind_*`) → `hz_step` (100 a row, 101 done, 1 error, like `SQLITE_ROW`/`SQLITE_DONE`) → `hz_column_count` / `_name` / `_type` (1 integer, 2 real, 3 text, 5 NULL) / `_int` / `_text` → `hz_reset` / `hz_finalize`, and `hz_errmsg(h)`. Any statement of the subset takes `?`. A `SELECT ... WHERE pk = ?` keeps its plan: each step is bind → key → one probe, and the schema is rechecked only when something was written or the schema cache reused an entry. A row's columns are found in one pass over its JSON and unescaped once; their text stays valid until the next step. `make test-asm-prep` runs random scripts with values both written and bound, statements kept and reused, through `hz_*` and the C `hdgl_prepare`/`hdgl_run`: same success or failure, same rows, files identical every 50 statements and at the end (40 seeds × 1,500: 219,846 checks, 0 failed), plus fixed cases (quotes, backslashes, tabs, UTF-8, NULLs, 40 tables pushing the lane's schema out of the cache, `DROP` then `CREATE` under a kept statement, errors). Prepared, one core, 20 k rows, median of 5:
+
+  | Workload (prepared) | C `hdgl_prepare` | asm `hz_prepare` | |
+  |----------|-------------|-----|--|
+  | `SELECT name, age FROM users WHERE id = ?` | 3.9 M q/s | 4.3 M q/s | level (runs move ±10 %) |
+  | `UPDATE users SET age = ? WHERE id = ?` | 0.27 M/s | 0.37 M/s | asm 1.4× |
+  | `INSERT INTO users VALUES (?, ?, ?)` | 1.19 M/s | 0.94 M/s | C 1.3× |
+
+  Plainly: an asm prepared `INSERT` still parses its text on every step (C has an insert lane), so it is the one row where C leads.
 
 The asm SQL subset, plainly:
 

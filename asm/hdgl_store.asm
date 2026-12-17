@@ -3441,6 +3441,8 @@ hz_end:
 ; ── exported entry points (System V) ───────────────────────────────────────
 global hz_open, hz_close, hz_put, hz_del, hz_get, hz_begin, hz_end, hz_flush
 global hz_state, hz_live, hz_each, hz_phi_tau, hz_record_key, hz_record_json, hz_sql
+global hz_prepare, hz_bind_int, hz_bind_text, hz_bind_null, hz_bind_count, hz_step, hz_reset, hz_finalize
+global hz_column_count, hz_column_name, hz_column_type, hz_column_int, hz_column_text, hz_errmsg
 
 ; void *hz_open(const char *dir, const char *secret, size_t slen, uint32_t strands)
 hz_open:
@@ -3579,6 +3581,21 @@ hz_live:    jmp  hz_core.hz_live
 hz_each:    jmp  hz_core.hz_each
 hz_phi_tau: jmp  hz_core.hz_phi_tau
 hz_sql:     jmp  hz_core.hz_sql_exec    ; int hz_sql(void *h, const char *text): rows to stdout
+; prepared statements: the sqlite3 shape (see hdgl_sql.asm)
+hz_prepare:      jmp  hz_core.hz_prepare
+hz_bind_int:     jmp  hz_core.hz_bind_int
+hz_bind_text:    jmp  hz_core.hz_bind_text
+hz_bind_null:    jmp  hz_core.hz_bind_null
+hz_bind_count:   jmp  hz_core.hz_bind_count
+hz_step:         jmp  hz_core.hz_step
+hz_reset:        jmp  hz_core.hz_sreset
+hz_finalize:     jmp  hz_core.hz_finalize
+hz_column_count: jmp  hz_core.hz_column_count
+hz_column_name:  jmp  hz_core.hz_column_name
+hz_column_type:  jmp  hz_core.hz_column_type
+hz_column_int:   jmp  hz_core.hz_column_int
+hz_column_text:  jmp  hz_core.hz_column_text
+hz_errmsg:       jmp  hz_core.hz_errmsg
 ; record accessors for C callers
 hz_record_key:                          ; rdi = record -> rax key (NUL-terminated)
     mov  rax, [rdi + R_KEY]

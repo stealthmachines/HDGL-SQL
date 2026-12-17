@@ -47,7 +47,7 @@ MIGRATE_BIN      = hdgl_from_sqlite
 MIGRATE_BACK_SRC = hdgl_to_sqlite.c
 MIGRATE_BACK_BIN = hdgl_to_sqlite
 
-.PHONY: all shared test test-sql test-seal asm test-asm test-asm-sql bench-asm metal-extract shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
+.PHONY: all shared test test-sql test-seal asm test-asm test-asm-sql test-asm-prep bench-asm metal-extract shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
 
 all: $(OBJDIR) $(LIB_STATIC)
 	@echo "Built: $(LIB_STATIC)"
@@ -124,6 +124,12 @@ test-asm-sql: all $(ASM_OBJ) tests/test_asm_sql.c
 	$(CC) -O2 -std=c11 -I$(INCDIR) -o test_asm_sql tests/test_asm_sql.c $(ASM_OBJ) $(LIB_STATIC) $(LDFLAGS) -Wl,--wrap=clock_gettime
 	@./test_asm_sql 12 600 && echo "asm SQL tests PASS (same answers and rows as the C front end)" || (echo "asm SQL tests FAIL"; exit 1)
 	@rm -f test_asm_sql
+
+test-asm-prep: all $(ASM_OBJ) tests/test_asm_prep.c
+	$(CC) -O2 -std=c11 -I$(INCDIR) -o test_asm_prep tests/test_asm_prep.c $(ASM_OBJ) $(LIB_STATIC) $(LDFLAGS) -Wl,--wrap=clock_gettime
+	@./test_asm_prep 12 600 && echo "asm prepared statement tests PASS (same rows and files as C prepared statements)" || (echo "asm prepared statement tests FAIL"; exit 1)
+	@BENCH=1 ./test_asm_prep
+	@rm -f test_asm_prep
 
 metal-extract: tools/hdgl_metal_extract.c
 	$(CC) $(CFLAGS) -o hdgl_metal_extract tools/hdgl_metal_extract.c
@@ -208,6 +214,7 @@ help:
 	@echo "  make test-seal     Build + run the one-seal tests (tamper, crash, old stores)"
 	@echo "  make test-asm      Hand-written asm store vs C: byte-identical files, cross-open"
 	@echo "  make test-asm-sql  SQL subset in asm vs the C front end: same answers, same rows"
+	@echo "  make test-asm-prep asm prepared statements (prepare/bind/step/column) vs C, + key-lane speed"
 	@echo "  make metal-extract Tool: copy the store off an hdgl_router64 disk image for the C build"
 	@echo "  make bench-asm     Raw store speed, asm vs C"
 	@echo "  make shell         Build hdglsql, the sqlite3-style shell"
