@@ -1,5 +1,5 @@
 /*
- * hdgl_sql.h  —  HDGL-SQL v0.5: a SQLite-style front end on the strand store
+ * hdgl_sql.h  —  HDGL-SQL v0.6: a SQLite-style front end on the strand store
  *
  * What it is
  * ──────────

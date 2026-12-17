@@ -53,7 +53,7 @@ static unsigned char *slurp(const char *p, size_t *n) {
 static int same_dirs(const char *a, const char *b) {
     DIR *dd = opendir(a); struct dirent *e; int files = 0, same = 1; char pa[4096], pb[4096];
     while ((e = readdir(dd))) {
-        if (e->d_name[0] == '.') continue;
+        if (e->d_name[0] == '.' || !strcmp(e->d_name, "snap.hdgl")) continue;   /* v0.6: the C build's checkpoint */
         snprintf(pa, sizeof pa, "%s/%s", a, e->d_name); snprintf(pb, sizeof pb, "%s/%s", b, e->d_name);
         size_t na, nb; unsigned char *x = slurp(pa, &na), *y = slurp(pb, &nb);
         if (!y || na != nb || memcmp(x, y, na)) {
@@ -108,6 +108,7 @@ static int compare_rows(zchg_store_t *c, void *a) {
     for (uint32_t i = 0; i < c->index_cap; i++) {
         zchg_store_record_t *r = c->index[i];
         if (!r || r->deleted || !r->key) continue;
+        zchg_store_touch(c, r);                                  /* v0.6: a body in S- comes back */
         const char *j; size_t jl;
         if (!hz_get(a, r->key, &j, &jl) || jl != r->payload_len || memcmp(j, r->payload, jl)) {
             if (strlen(r->key) == ZCHG_STORE_KEY_MAX) continue;   /* a key cut to 1024 in its frame: found by address only, in either build */

@@ -4,7 +4,15 @@ HDGL-SQL is an embeddable storage engine — a compiled library (`libhdglsql.a` 
 
 It stores signed binary frames in append-only strand files, with deterministic key routing by phi-tau hash and EMA-based analog authority signaling.
 
-**v0.5 (what is new since v0.4): it goes wherever SQLite goes.**
+**v0.6 (what is new since v0.5): Spiral8, a dual-spiral memory under the same files.**
+
+- **S+ / S− tiering.** A row's body and decoded columns live in memory (S+) or only in its strand file (S−). Every record keeps its key, type, address, authority and deleted flag in memory and knows where its latest frame starts, so a body comes back with one read. Set a memory budget (`HDGL_HOT_BUDGET=64M`, or `zchg_store_set_hot_budget`) and **ECHO** contracts the S+ weight of every row, w ← w / φ, moving rows below 1/φ⁸ to S−; a row read again is boosted back (w ← 0.3 + 0.7 w). No budget is the default. See [Spiral8](#spiral8-s-s-tiering-trace_commit-cassini-epochs-v06).
+- **TRACE_COMMIT checkpoint (`snap.hdgl`).** Close writes the index, type lists, strand signals and every table's column snapshot to `snap.hdgl`, bound to the last statement's sign. The next open checks and reads only the statements written after it, and the first query of a table takes its column snapshot back instead of decoding every row. 1 M rows: open + first `SELECT SUM` 1.5 s → 0.9 s.
+- **Block marks.** Every 4 KiB block of every strand has an 8-byte mark under your secret, kept in `snap.hdgl`. A fast open does not reread old bytes; each block is checked the first time any of its bytes are read back, and a block that does not match makes the store refuse writes, as an altered byte does at a full open. `HDGL_VERIFY_ALL=1` still forces the full v0.5 open.
+- **Cassini parity epochs.** One writer thread and any number of reader threads on one store, readers taking no lock (`zchg_store_share`, `zchg_store_get_copy`). The epoch is a Fibonacci pair (A, B); its parity is the sign of N = B² − AB − A² = ±1, which flips at each step. Checked under ThreadSanitizer.
+- **Same files.** Strand files and `signs.hdgl` are byte for byte what v0.5 writes (the asm build still writes identical files). `snap.hdgl` is one extra file that v0.5 and the asm never open; a store v0.5 wrote to after v0.6 opens fast, checking only what v0.5 added.
+
+**v0.5 (what was new since v0.4): it goes wherever SQLite goes.**
 
 - **Every common SQLite binding runs on it, checked against real SQLite.** Python `sqlite3`, C, C++ (SQLiteCpp), PHP (`SQLite3` and `PDO_SQLITE`), Ruby (`sqlite3` gem), Go (`mattn/go-sqlite3`), Rust (`rusqlite`), .NET (`Microsoft.Data.Sqlite`), Java/Kotlin (`sqlite-jdbc`, including the metadata calls GUI tools use), Node (`better-sqlite3`) and the browser (`sql.js`): each one runs the same script on SQLite and on HDGL-SQL, and the output is the same line for line. `sh tests/bindings/run.sh` repeats it. See [Universality](#universality-bindings-exe-elf-wasm).
 - **All 287 functions of the sqlite3 C API** (the same set the system `libsqlite3.so.0` exports), with SQLite's real `sqlite3.h` shapes and constants, so bindings compile and load unchanged.
@@ -28,13 +36,13 @@ It stores signed binary frames in append-only strand files, with deterministic k
 
 **SQL (since v0.3):** a SQL front end and a `sqlite3`-style shell on top of the strand store, and drops OpenSSL. Tables, rows, primary keys, joins, `WHERE` / `GROUP BY` / `ORDER BY`, `UPDATE`, `DELETE`, plus things the strand store gives for free: every past version of every row (`HISTORY`), lattice-parent joins, and per-row phi address / strand / authority columns. Pure C, no third-party code in the library.
 
-**One sign per statement (v0.4):** frames no longer carry a signature each. Every statement gets one 20-byte sign over exactly the bytes it wrote, chained to the sign of the statement before it, appended to `signs.hdgl`. It is built only from the ℤ[φ] ladder mod 2⁶⁴ (`SCALE_PHI`) and an add-rotate-xor fold: no multiply, no prime modulus, no third-party algorithm anywhere. One altered byte anywhere, a reordered or dropped statement, or a wrong secret, and nothing loads. See [One sign per statement](#one-sign-per-statement).
+**One sign per statement (v0.4):** frames no longer carry a signature each. Every statement gets one 20-byte sign over exactly the bytes it wrote, chained to the sign of the statement before it, appended to `signs.hdgl`. It is built only from the ℤ[φ] ladder mod 2⁶⁴ (`SCALE_PHI`) and an add-rotate-xor fold: no multiply, no prime modulus, no third-party algorithm anywhere. One altered byte anywhere, a reordered or dropped statement, or a wrong secret, and nothing loads (v0.6: after an open from `snap.hdgl`, an altered byte before the snapshot is caught by its block mark when that block is first read, and writes are refused). See [One sign per statement](#one-sign-per-statement).
 
 **Hand-written asm (v0.3):** the store core and a SQL subset also exist as one hand-written x86-64 NASM file, built two ways: hosted on Linux (no libc), where it writes byte-for-byte the same files as the C build, and bare metal inside [hdgl_router64](https://github.com/stealthmachines/hdgl_router64), where the database lives in disk sectors and is reached from the router's serial shell. See [asm](#hand-written-asm-hosted-and-bare-metal).
 
 **v0.2 added:** arbitrary strand count (8–256, power-of-2), a dynamic growing index (up to 16 M slots), shard-aware multi-node routing, and per-store write buffers with no static globals.
 
-## v0.5 in one minute
+## v0.6 in one minute
 
 ```bash
 make shell
@@ -42,7 +50,7 @@ make shell
 ```
 
 ```
-HDGL-SQL v0.5  store ./mydb  (8 strands, signed)
+HDGL-SQL v0.6  store ./mydb  (8 strands, signed)
 hdglsql> CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER DEFAULT 0);
 hdglsql> CREATE TABLE posts (id INTEGER PRIMARY KEY, owner INTEGER REFERENCES users, title TEXT, score REAL);
 hdglsql> INSERT INTO users (name, age) VALUES ('alice', 31), ('bob', 27), ('carol', 45);
@@ -117,7 +125,7 @@ Tables with no `CREATE TABLE` still work: any `record_type` written with the raw
 
 Every row also has these read-only columns: `rowid`, `_key`, `_phi` (16-hex phi address), `_parent` (lattice_ref), `_strand`, `_authority` (EMA), `_ts` (ms), `_type`, `_payload` (raw JSON), and in `HISTORY` queries `_deleted`.
 
-## SQL dialect (v0.5)
+## SQL dialect (v0.6)
 
 ```
 CREATE TABLE [IF NOT EXISTS] t (col [type] [PRIMARY KEY] [NOT NULL] [DEFAULT lit] [REFERENCES u], ...
@@ -178,11 +186,72 @@ The raw store is fast; what costs time in a SQL engine is the work around it. HD
 - **Batched writes, one sign:** each `INSERT`/`UPDATE`/`DELETE` statement is written with one `write()` per strand (`zchg_store_batch_begin/end`), and its sign is appended once at its end. Frames are not signed one by one; each strand's bytes go into the statement's strand chain as they are written.
 - **Smaller costs:** records come from slabs of 1024 (rows written together sit together), the store keeps the key and row text the SQL layer built instead of copying them (`zchg_store_put_phi_own`), and numbers are formatted and parsed without `printf`/`strtod` where the result is provably the same (checked against them on millions of random values).
 
-### Not in v0.5
+### Not in v0.6
 
-Subqueries inside expressions (`(SELECT ...)` as a value, `IN (SELECT ...)`, `EXISTS`), correlated subqueries, `WITH` (CTEs), window functions, `GLOB` / `REGEXP`, `COLLATE`, views, triggers, secondary indexes, `UNIQUE`/`CHECK` constraints, composite primary keys, more than one `REFERENCES` column per table, `BLOB` values, aggregate user functions, concurrent writers. Statements using these fail with a plain error rather than being ignored.
+Subqueries inside expressions (`(SELECT ...)` as a value, `IN (SELECT ...)`, `EXISTS`), correlated subqueries, `WITH` (CTEs), window functions, `GLOB` / `REGEXP`, `COLLATE`, views, triggers, secondary indexes, `UNIQUE`/`CHECK` constraints, composite primary keys, more than one `REFERENCES` column per table, `BLOB` values, aggregate user functions, concurrent writers (v0.6 allows one writer thread with lock-free reader threads on the store API; SQL connections are still one thread each). Statements using these fail with a plain error rather than being ignored.
 
 `BEGIN` ... `COMMIT` is one signed unit: its sign is written once, at `COMMIT`, so after a crash either all of it shows or none of it does. `ROLLBACK` (C front end) writes the old version of every row the transaction touched back, so the transaction and its undoing are both in the history and the result is signed as one statement; the asm subset refuses `ROLLBACK`. Closing the shell with a `BEGIN` still open commits it; the `sqlite3` API rolls it back, as SQLite does.
+
+## Spiral8: S+/S− tiering, TRACE_COMMIT, Cassini epochs (v0.6)
+
+Three parts, all in `src/zchg_store.c` (store) and `src/hdgl_sql.c` (column snapshots). None of them changes a byte of the strand files or `signs.hdgl`.
+
+**S+ / S− (dual-spiral memory).**
+
+- Each record now carries `frame_off` / `frame_len` (where its latest frame is in its strand), `tier` (S+ or S−) and `echo_w` (its S+ weight).
+- S− keeps the record and drops only the JSON body and the decoded column cache: the SQL layer holds record pointers, and lookups, type scans and the type filter never need the body.
+- `zchg_store_get`, `get_by_addr`, `scan`, `scan_type` and `scan_ref` return records with the body in memory, as before. A body in S− comes back with one `pread` of its frame (`zchg_store_touch`). A whole table comes back with sequential 1 MiB reads of the strands (`zchg_store_prefetch_type`, which the SQL layer calls before a full scan).
+- **ECHO** runs only between statements (an autocommit put ends, `batch_end` / `flush`, or the last statement in flight ends), never while one runs, so a pointer you got stays good until then. With a budget set, a clock hand walks the records: each S+ weight contracts w ← w / φ, and a row whose weight falls below 1/φ⁸ goes to S−, until S+ is back under 7/8 of the budget. A row brought back is boosted w ← 0.3 + 0.7 w (the store's own EMA).
+- The weight is memory only. The authority written into each frame is untouched, so the bytes on disk are the same with or without a budget.
+
+**TRACE_COMMIT (`snap.hdgl`).**
+
+- Close writes it when anything changed since the open (`HDGL_SNAP=0` turns it off). It holds:
+  - every record (key, type, address, frame offset, authority, time, deleted, its index slot);
+  - the type lists and their versions;
+  - the strand signals and the block marks;
+  - named blobs from the SQL layer: each table's column snapshot.
+- Its header names the last statement, that statement's sign, where its record sits in `signs.hdgl`, and every strand's length. An 8-byte mark under your secret (the phi-mix chain and seal, generation = statement number, the statement's sign mixed in) covers every other byte.
+- **Open.** The snapshot is used only if all of these hold:
+  - its mark matches;
+  - `signs.hdgl` still holds that statement, with that sign, at that place;
+  - every strand is at least as long as it was.
+
+  Then the open checks only the statements after it, reads only their frames, and starts every row in S−. Anything else (damaged or stale snapshot, wrong secret, a cut `signs.hdgl`) means the full open, exactly as v0.5.
+- **SQL.** A table's first query takes its column snapshot from the blob and finds its rows again by address. A snapshot older than the table is brought up to date from the change log, or rebuilt.
+
+**Block marks.**
+
+- The trade of a fast open is that bytes before the snapshot are not reread. To keep "an altered byte is refused", every 4 KiB block of every strand has an 8-byte mark: the phi-mix chain under your secret, with the lane set from the strand and block number.
+- Marks are made as bytes are written, and at a full open from the bytes just checked. They are kept in `snap.hdgl`.
+- After a fast open, each block is checked the first time any of its bytes are read back. That covers a fault-in, a prefetch and a `HISTORY` read.
+- A block that does not match makes the read fail and the store refuse writes, as at a full open.
+- The last, unfinished block of each strand is read and checked at open.
+- **Difference from v0.5:** an altered byte in a block nobody reads is found only by the full open (`HDGL_VERIFY_ALL=1`), not at every open.
+
+**Cassini parity epochs (one writer, many readers).**
+
+- `zchg_store_share(store)` turns them on. The epoch is a Fibonacci pair (A, B) → (B, A + B); Cassini's identity N = B² − AB − A² = ±1 holds mod 2⁶⁴ and changes sign at each step, and the sign is the parity.
+- **Readers** (`zchg_store_get_copy`, or `zchg_store_read_enter` / `_exit` around your own reads) take no lock: they count themselves into the current parity, copy the body out, and retry if a change overlapped the read.
+- **The writer** retires what it replaces (bodies, column caches, old index arrays after a rehash) instead of freeing it. At the end of each statement it steps the pair (N changes sign), waits for the readers of the old parity to leave, and frees what was retired.
+- One writer thread (puts, deletes, batches, flush, close). A reader that finds a body in S− brings it back under a short lock shared with the writer's record changes.
+- `make test-tier` runs 4 reader threads against a writer that rewrites, inserts (rehashes), deletes and evicts; `make test-tier-tsan` runs the same under ThreadSanitizer. Both pass.
+
+**Measured** (`make bench-tier`, 1 M rows of 4 columns, Xeon VM, one run):
+
+| | full open (v0.5 way) | from `snap.hdgl` |
+|--|--|--|
+| open | 0.55 s | 0.25–0.3 s |
+| open + first `SELECT SUM(v) WHERE g = 3` | 1.5 s | 0.8–0.9 s |
+| close that writes the checkpoint | — | 1.2–1.4 s (139 MB `snap.hdgl` for 111 MB of strands) |
+
+Random `get` of 1 M keys: 1.9–2.1 M/s with every body in S+; 0.38 M/s with a budget of 1/16 of the data (each miss is one `pread`). `make bench-sql` with snapshots on measured level with v0.5, within this VM's ±10 % run-to-run spread (insert 0.93–1.09 M rows/s vs 1.11 M; prepared key read 1.5–1.9 M/s vs 1.7 M).
+
+**Plainly.**
+
+- A close that writes the checkpoint costs time proportional to the database: it pays off when a database is opened more often than it is written.
+- `snap.hdgl` is about as big as the strands.
+- Rolling back whole statements is still not detected (see below). A snapshot from before such a rollback is refused, because its statement is no longer in `signs.hdgl`.
 
 ## One sign per statement
 
@@ -251,6 +320,9 @@ make sqlite3       # sqlite3/libsqlite3.so.0 + libhdgl_sqlite3.a: the sqlite3 C 
 make test-sqlite3-py # Python's sqlite3 module on SQLite and on HDGL-SQL: same output
 make test-sqlite3-c  # a sqlite3 C API program on SQLite and on HDGL-SQL: same output
 make test-seal     # signs: every bit flipped, reorder/drop/duplicate, wrong secret, crashes, keyless edits (44 checks)
+make test-tier     # v0.6: S+/S- and ECHO, snap.hdgl fast open, block marks, damaged/stale snapshots, epochs with 4 reader threads (51 checks)
+make test-tier-tsan  # the same built with ThreadSanitizer
+make bench-tier    # v0.6: open + first query with and without snap.hdgl, random reads with a budget
 make bench-sign    # one sign per statement: speed, bit statistics, cost in the store
 make asm           # obj/hdgl_store_asm.o, the hand-written store + SQL subset (needs nasm)
 make test-asm      # asm store vs C store: byte-identical files, cross-open, tamper, crash
@@ -359,7 +431,7 @@ Differences, plainly:
 - It does not read or write SQLite files (`hdgl_from_sqlite` / `hdgl_to_sqlite` convert).
 - The SQL is HDGL-SQL's dialect (above), not all of SQLite's. Through the sqlite3 API a name that is no table and has no rows is `no such table` at prepare, as in SQLite (the native `hdgl_*` API still reads it as an empty record type). BLOBs (`SQLITE_MISMATCH`: rows are JSON text), aggregate and window user functions, collations, virtual tables, the backup API (copy the directory instead), extensions and authorizer callbacks return an error with a plain message instead of working. Uncommitted work is rolled back at close.
 - Integers past 64 bits stay exact (see above) and come back as `TEXT` digits; SQLite would have turned them into a `REAL`.
-- It reports itself as SQLite 3.46.1 (`sqlite3_libversion`), because bindings check the version; `sqlite3_sourceid()` says `HDGL-SQL v0.5 sqlite3 C API`.
+- It reports itself as SQLite 3.46.1 (`sqlite3_libversion`), because bindings check the version; `sqlite3_sourceid()` says `HDGL-SQL v0.6 sqlite3 C API`.
 
 ## Universality: bindings, exe, elf, wasm
 
@@ -449,6 +521,7 @@ strand_9.hdgl
 ...
 strand_N.hdgl
 signs.hdgl             (v0.4: one 20-byte sign per statement, append only)
+snap.hdgl              (v0.6: TRACE_COMMIT checkpoint, rewritten at close; optional, older versions ignore it)
 ```
 
 Every frame is serialized as:
@@ -513,6 +586,15 @@ Records (`zchg_store_record_t`) gain `key` (the logical key; NULL for v0.2 frame
 - `zchg_store_scan(store, cb, user)` — iterate all live records.
 - `zchg_store_scan_type(store, record_type, cb, user)` — iterate by record_type.
 - `zchg_store_scan_ref(store, lattice_ref, cb, user)` — iterate children by lattice_ref.
+
+**v0.6 (Spiral8):**
+
+- `zchg_store_touch(store, rec)` — bring a record's body back from S− (0 ok); `zchg_store_prefetch_type(store, type)` — a whole type back with sequential reads.
+- `zchg_store_set_hot_budget(store, bytes)` (or `HDGL_HOT_BUDGET=64M`), `zchg_store_echo(store)`, `zchg_store_tier_enter/leave(store)` (around a statement: nothing is evicted inside), `zchg_store_tier_stats(store, &stats)`.
+- `zchg_store_find_addr(store, phi)` — a record in any tier, deleted or not, without its body; `zchg_store_scan_type_keys(...)` — a type scan that never fetches bodies.
+- `zchg_store_checkpoint(store)` — write `snap.hdgl` now (close does it when anything changed); `zchg_store_snap_put(store, name, data, len)` / `zchg_store_snap_blob(store, name, &len)` — named data kept in it.
+- `zchg_store_share(store)`, `zchg_store_get_copy(store, key, &json, &len)`, `zchg_store_read_enter/exit(store, parity)`, `zchg_store_epoch(store, &a, &b, &parity)` — Cassini parity epochs.
+- Environment: `HDGL_HOT_BUDGET` (bytes, `k`/`M`/`G`), `HDGL_SNAP=0` (no checkpoints), `HDGL_VERIFY_ALL=1` (always the full open).
 
 **Signals and routing:**
 

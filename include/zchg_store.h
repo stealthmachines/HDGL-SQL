@@ -1,5 +1,13 @@
 /*
- * zchg_store.h  —  HDGL-sql v0.4: Strand-Native Persistent Store
+ * zchg_store.h  —  HDGL-sql v0.6: Strand-Native Persistent Store
+ *
+ * v0.6 additions (Spiral8)
+ * ──────────────
+ * • S+/S- tiering: record bodies leave memory under a budget (ECHO, w <- w/phi)
+ *   and come back with one read of their frame.
+ * • TRACE_COMMIT: snap.hdgl, a checkpoint bound to the last statement's sign;
+ *   the next open checks and reads only what came after it.
+ * • Cassini parity epochs: one writer thread, many lock-free reader threads.
  *
  * v0.4 additions
  * ──────────────
@@ -126,7 +134,14 @@ typedef struct zchg_store_record {
     char       *key;                             /* v0.3: logical key (NULL for v0.2 frames) */
     uint8_t     deleted;                         /* v0.3: 1 = tombstoned (hidden from get/scan) */
     void       *_cols;                           /* v0.3: decoded-column cache owned by hdgl_sql (freed by the store when the payload changes) */
+    uint64_t    frame_off;                       /* v0.6: where the latest frame starts in its strand (the S- address) */
+    uint32_t    frame_len;                       /* v0.6: header + payload bytes of that frame */
+    uint8_t     tier;                            /* v0.6: ZCHG_TIER_HOT (body in memory, S+) or ZCHG_TIER_COLD (S-) */
+    float       echo_w;                          /* v0.6: ECHO weight in S+ (memory only, never written) */
 } zchg_store_record_t;
+
+#define ZCHG_TIER_HOT   0
+#define ZCHG_TIER_COLD  1
 
 /* ============================================================================
  * Per-Strand Analog Signal
@@ -178,6 +193,8 @@ typedef struct {
     uint32_t                _ntypes, _types_cap;
     void                   *_seal;          /* v0.4: one sign per statement (when a secret is set) */
     void                   *_slabs;         /* v0.3: record slabs (records are freed with the store) */
+    void                   *_tier;          /* v0.6: S+/S- tiering and the snapshot (snap.hdgl) */
+    void                   *_epoch;         /* v0.6: Cassini parity epochs (NULL unless zchg_store_share) */
 } zchg_store_t;
 
 /* ============================================================================
@@ -377,6 +394,83 @@ uint64_t zchg_store_phi_addr(const char *key);
  * Returns a value in [0, shard_count).  Use before put() to route keys.
  */
 uint32_t zchg_store_shard_of(const char *key, uint32_t shard_count);
+
+/* ============================================================================
+ * v0.6  S+ / S- tiering (Spiral8)
+ * ============================================================================
+ * A record's body (payload) and decoded columns live in memory (S+) or only
+ * in its strand file (S-). Every record keeps its key, type, address,
+ * authority and deleted flag in memory and knows where its latest frame is,
+ * so a body comes back with one read. zchg_store_get / get_by_addr / scan /
+ * scan_type return records with their body in memory, as before.
+ *
+ * With a budget (zchg_store_set_hot_budget, or HDGL_HOT_BUDGET=64M in the
+ * environment), ECHO contracts the S+ weight of records (w <- w / phi) when
+ * S+ is over budget and moves those under 1/phi^8 to S-. It runs only
+ * between statements: when an autocommit put ends, at batch_end / flush,
+ * and when the last zchg_store_tier_enter is matched by its _leave.
+ * Default: no budget (nothing is evicted).
+ * ============================================================================ */
+int  zchg_store_touch_slow(zchg_store_t *store, zchg_store_record_t *r);
+/* zchg_store_touch - bring a record's body to S+ if it is in S- (0 ok, -1 read error) */
+static inline int zchg_store_touch(zchg_store_t *store, zchg_store_record_t *r) {
+    return r->tier == ZCHG_TIER_HOT ? 0 : zchg_store_touch_slow(store, r);
+}
+/* every row of one type back in S+, with sequential reads of the strands */
+void zchg_store_prefetch_type(zchg_store_t *store, const char *record_type);
+void zchg_store_set_hot_budget(zchg_store_t *store, size_t bytes);   /* 0 = no limit */
+void zchg_store_tier_enter(zchg_store_t *store);   /* a statement starts: nothing is evicted */
+void zchg_store_tier_leave(zchg_store_t *store);   /* it ends: ECHO if S+ is over budget */
+void zchg_store_echo(zchg_store_t *store);         /* run ECHO now (between statements only) */
+/* a record by address in any tier, deleted or not, without reading its body */
+zchg_store_record_t *zchg_store_find_addr(zchg_store_t *store, uint64_t phi_addr);
+/* scan_type without the bodies: cb may read key, type, address, flags only */
+int  zchg_store_scan_type_keys(zchg_store_t *store, const char *record_type,
+                               void (*cb)(zchg_store_record_t *rec, void *user), void *user);
+
+typedef struct {
+    size_t   hot_bytes, hot_budget;
+    uint64_t faults, evictions, echo_steps, cold_records;
+    int      fast_open;          /* this open came from snap.hdgl */
+    uint64_t snap_stmt;          /* the statement of the snapshot used or last written */
+    uint64_t epoch_flips;
+} zchg_tier_stats_t;
+void zchg_store_tier_stats(zchg_store_t *store, zchg_tier_stats_t *out);
+
+/* ============================================================================
+ * v0.6  TRACE_COMMIT checkpoint (snap.hdgl)
+ * ============================================================================
+ * zchg_store_close writes snap.hdgl when anything changed since the open
+ * (HDGL_SNAP=0 turns it off): the index, the type lists and versions, the
+ * strand signals and the named blobs below, bound to the last statement's
+ * sign. The next open checks only the statements after it and reads only
+ * their frames (HDGL_VERIFY_ALL=1 forces the full check). Strand files and
+ * signs.hdgl are unchanged; older versions ignore snap.hdgl.
+ * ============================================================================ */
+int  zchg_store_checkpoint(zchg_store_t *store);
+/* named data kept with the next checkpoint (data NULL: drop it) */
+int  zchg_store_snap_put(zchg_store_t *store, const char *name, const void *data, size_t len);
+/* named data the snapshot this open used carried (NULL: none); valid until close */
+const void *zchg_store_snap_blob(zchg_store_t *store, const char *name, size_t *len);
+
+/* ============================================================================
+ * v0.6  Cassini parity epochs (one writer thread, many reader threads)
+ * ============================================================================
+ * zchg_store_share turns them on (call it before the threads start). The
+ * epoch is a Fibonacci pair (A, B); its parity is the sign of Cassini's
+ * N = B^2 - AB - A^2 = +-1, which flips with every step. The writer (puts,
+ * deletes, batches, flush, close: one thread) retires what it replaces and,
+ * at the end of each statement, steps the pair and frees what the readers of
+ * the old parity could still see once they have left.
+ * Readers on other threads use zchg_store_get_copy, which takes no lock: it
+ * copies the body out and retries if a change overlapped the read.
+ * ============================================================================ */
+int  zchg_store_share(zchg_store_t *store);
+unsigned zchg_store_read_enter(zchg_store_t *store);
+void zchg_store_read_exit(zchg_store_t *store, unsigned parity);
+/* 1 found (*json malloc'd, NUL-terminated), 0 not found, -1 error */
+int  zchg_store_get_copy(zchg_store_t *store, const char *key, char **json, size_t *len);
+void zchg_store_epoch(zchg_store_t *store, uint64_t *a, uint64_t *b, int *parity);
 
 #ifdef __cplusplus
 }

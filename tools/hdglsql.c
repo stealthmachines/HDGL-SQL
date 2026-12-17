@@ -1,5 +1,5 @@
 /*
- * hdglsql.c  —  interactive shell for HDGL-SQL v0.5 (feels like sqlite3)
+ * hdglsql.c  —  interactive shell for HDGL-SQL v0.6 (feels like sqlite3)
  *
  *   hdglsql [-key SECRET] [-strands N] DIR ["SQL; SQL; ..."]
  *
@@ -300,7 +300,7 @@ int main(int argc, char **argv) {
     int interactive = !sql && isatty(0);
     if (interactive) {
         sh.mode = MODE_BOX; sh.headers = 1;
-        printf("HDGL-SQL v0.5  store %s  (%u strands%s)\nEnter \".help\" for usage hints.\n", dir,
+        printf("HDGL-SQL v0.6  store %s  (%u strands%s)\nEnter \".help\" for usage hints.\n", dir,
                hdgl_store(db)->strand_count, key && *key ? ", signed" : ", UNSIGNED: no -key / HDGL_SECRET");
     }
     int rc = 0;

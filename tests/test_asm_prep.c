@@ -372,7 +372,7 @@ int main(int argc, char **argv) {
             else gen(&q);
             run_one(c, a, q.s, seed, i);
             if (getenv("BYTES") || i % 50 == 49) {
-                char cmd[512]; snprintf(cmd, sizeof cmd, "diff -rq %s %s >/dev/null 2>&1", DC, DA);
+                char cmd[512]; snprintf(cmd, sizeof cmd, "diff -rq -x snap.hdgl %s %s >/dev/null 2>&1", DC, DA);
                 int same = system(cmd) == 0;
                 CHECK(same, "seed %d: files differ after op %d: %s", seed, i, q.s);
                 if (!same && getenv("BYTES")) exit(2);
@@ -381,7 +381,7 @@ int main(int argc, char **argv) {
         if (inbatch) { np = 0; run_one(c, a, "COMMIT", seed, nops); }
         drop_all();
         hdgl_close(c); hz_close(a);
-        char cmd[512]; snprintf(cmd, sizeof cmd, "diff -rq %s %s >/dev/null 2>&1", DC, DA);
+        char cmd[512]; snprintf(cmd, sizeof cmd, "diff -rq -x snap.hdgl %s %s >/dev/null 2>&1", DC, DA);
         int same = system(cmd) == 0;
         CHECK(same, "seed %d: files differ at the end", seed);
         same_files += same; seeds_run++;

@@ -1379,6 +1379,7 @@ typedef struct schema {
     int ref;                  /* column index of REFERENCES, -1 = none */
     long long next_rowid; int rowid_known;
     struct colsnap *snap;     /* decoded column arrays of the table (see snap_get) */
+    int snap_tried;           /* v0.6: looked for its snapshot in snap.hdgl */
     struct schema *next;
 } schema;
 
@@ -1416,6 +1417,7 @@ static int col_index(schema *sc, const char *c) {
     return -1;
 }
 static void snap_free(struct colsnap *n);
+static void snap_save(struct hdgl_db *db, schema *sc);
 static void free_schema(schema *s) { snap_free(s->snap); ar_free(&s->ar); free(s->sql); free(s); }
 
 /* parse a CREATE TABLE text into a schema (owns its own arena) */
@@ -1515,6 +1517,8 @@ int hdgl_wrap(zchg_store_t *store, hdgl_db **out) {
 
 void hdgl_close(hdgl_db *db) {
     if (!db) return;
+    if (db->store && zchg_store_seal_state(db->store) >= 0)
+        for (schema *sc = db->schemas; sc; sc = sc->next) snap_save(db, sc);   /* v0.6: into snap.hdgl */
     while (db->schemas) { schema *n = db->schemas->next; free_schema(db->schemas); db->schemas = n; }
     if (db->intx) { zchg_store_batch_end(db->store); db->intx = 0; }   /* an open BEGIN is committed */
     tx_forget(db);
@@ -1653,6 +1657,7 @@ typedef struct colsnap {
     uint64_t *th;                               /* text cells: hash of the text (same layout as cols) */
     arena txt;                                  /* the snapshot's text, one copy per distinct value per column */
     long long *mk; uint32_t *mv; size_t mcap;   /* open addressing: key -> row + 1 (0 empty) */
+    uint64_t kept; int haskept;                 /* v0.6: the version snap.hdgl already holds */
 } colsnap;
 
 typedef struct {
@@ -1812,6 +1817,7 @@ static jobj *src_obj(ctx *c, source *s) {
             colcache *cc = (colcache *)r->_cols;
             s->obj.f = cc->f; s->obj.n = cc->n; s->aligned = cc->aligned;
         } else {
+            if (!s->history) zchg_store_touch(c->db->store, r);          /* v0.6: body back from S- */
             if (json_parse(c->ar, r->payload, r->payload_len, &s->obj) != 0) { s->obj.n = 0; s->obj.f = NULL; }
             if (s->sc) { s->obj = align_cols(c->ar, &s->obj, s->sc); s->aligned = 1; }
             if (!s->history) {
@@ -1852,7 +1858,9 @@ static val col_value(ctx *c, source *s, expr *e) {
     case SP_TS: return v_int((long long)r->last_ts);
     case SP_TYPE: return v_text(r->record_type, strlen(r->record_type));
     case SP_DELETED: return v_int(r->deleted);
-    case SP_PAYLOAD: return v_text(r->payload ? r->payload : "", r->payload_len);
+    case SP_PAYLOAD:
+        if (!s->history) zchg_store_touch(c->db->store, r);
+        return v_text(r->payload ? r->payload : "", r->payload_len);
     default: break;
     }
     jobj *o = src_obj(c, s);
@@ -2552,6 +2560,7 @@ static void build_hash(ctx *c, int i) {
     sbuf kb = {0};
     zchg_store_t *st = c->db->store;
     zchg_store_record_t **rows = NULL;
+    if (!s->history) zchg_store_prefetch_type(st, s->tname);
     size_t n = s->history ? s->nhist : zchg_store_type_rows(st, s->tname, &rows);
     for (size_t k = 0; k < n && !c->err; k++) {
         zchg_store_record_t *r = s->history ? s->hist[k] : rows[k];
@@ -2903,6 +2912,131 @@ static int snap_refresh(ctx *c, source *s, colsnap *n, uint64_t ver) {
     n->ver = ver;
     return 0;
 }
+/* ---- v0.6: column snapshots kept in snap.hdgl (TRACE_COMMIT) ----------------
+ * At close each table's snapshot, when it is current, goes to the store as a
+ * named blob ("sql/<table>"); the store writes it into snap.hdgl, bound to the
+ * last statement's sign. On the next open the first query of the table takes
+ * it back instead of decoding every row: rows are found again by address, and
+ * a snapshot older than the table is brought up to date from the change log
+ * (or rebuilt). Blob: "HSQ1", u32 ncol, ncol x (u16 len, name), u64 version,
+ * u64 rows, then per row u64 address, u8 dead, and per column u8 type +
+ * 8 bytes (integer, real) or u32 len + bytes (text, big integer). */
+typedef struct { uint8_t *p; size_t n, cap; int oom; } blobw;
+static void bw_put(blobw *b, const void *d, size_t k) {
+    if (b->oom) return;
+    if (b->n + k > b->cap) {
+        size_t nc = b->cap ? b->cap : 4096;
+        while (nc < b->n + k) nc *= 2;
+        uint8_t *q = (uint8_t *)realloc(b->p, nc);
+        if (!q) { b->oom = 1; return; }
+        b->p = q; b->cap = nc;
+    }
+    memcpy(b->p + b->n, d, k); b->n += k;
+}
+static void bw_u(blobw *b, uint64_t v, int k) { uint8_t x[8]; for (int i = 0; i < k; i++) x[i] = (uint8_t)(v >> (8 * i)); bw_put(b, x, (size_t)k); }
+static uint64_t br_u(const uint8_t **p, const uint8_t *e, int k, int *bad) {
+    if (*bad || e - *p < k) { *bad = 1; return 0; }
+    uint64_t v = 0;
+    for (int i = k - 1; i >= 0; i--) v = v << 8 | (*p)[i];
+    *p += k;
+    return v;
+}
+static void snap_save(hdgl_db *db, schema *sc) {
+    colsnap *n = sc->snap;
+    if (!n || n->ncol != sc->ndefs || n->ver != zchg_store_type_version(db->store, sc->name)) return;
+    if (n->haskept && n->kept == n->ver) return;    /* snap.hdgl already has this one */
+    blobw b = { 0 };
+    bw_put(&b, "HSQ1", 4);
+    bw_u(&b, (uint64_t)n->ncol, 4);
+    for (int i = 0; i < sc->ndefs; i++) { size_t l = strlen(sc->defs[i].name); bw_u(&b, l, 2); bw_put(&b, sc->defs[i].name, l); }
+    bw_u(&b, n->ver, 8);
+    bw_u(&b, n->n, 8);
+    for (size_t row = 0; row < n->n; row++) {
+        bw_u(&b, n->recs[row]->phi_addr, 8);
+        bw_u(&b, n->dead[row], 1);
+        for (int ci = 0; ci < n->ncol; ci++) {
+            val v = n->cols[(size_t)ci * n->cap + row];
+            bw_u(&b, (uint64_t)v.t, 1);
+            if (v.t == T_INT) bw_u(&b, (uint64_t)v.i, 8);
+            else if (v.t == T_REAL) { uint64_t u; memcpy(&u, &v.r, 8); bw_u(&b, u, 8); }
+            else if (v.t == T_TEXT || v.t == T_BIG) { bw_u(&b, v.n, 4); bw_put(&b, v.s, v.n); }
+        }
+    }
+    char nm[64];
+    snprintf(nm, sizeof nm, "sql/%s", sc->name);
+    if (!b.oom && zchg_store_snap_put(db->store, nm, b.p, b.n) == 0) { n->kept = n->ver; n->haskept = 1; }
+    free(b.p);
+}
+static colsnap *snap_load(ctx *c, source *s) {
+    schema *sc = s->sc;
+    zchg_store_t *st = c->db->store;
+    char nm[64];
+    snprintf(nm, sizeof nm, "sql/%s", s->tname);
+    size_t bl = 0;
+    const uint8_t *p = (const uint8_t *)zchg_store_snap_blob(st, nm, &bl), *e = p + bl;
+    if (!p || bl < 4 || memcmp(p, "HSQ1", 4)) return NULL;
+    p += 4;
+    int bad = 0;
+    if ((int)br_u(&p, e, 4, &bad) != sc->ndefs || bad) return NULL;
+    for (int i = 0; i < sc->ndefs; i++) {
+        size_t l = (size_t)br_u(&p, e, 2, &bad);
+        if (bad || (size_t)(e - p) < l || strlen(sc->defs[i].name) != l || memcmp(p, sc->defs[i].name, l)) return NULL;
+        p += l;
+    }
+    uint64_t ver = br_u(&p, e, 8, &bad), rows = br_u(&p, e, 8, &bad);
+    if (bad || rows > (uint64_t)(e - p) || rows >= 0x3FFFFFFFu) return NULL;
+    colsnap *n = (colsnap *)calloc(1, sizeof *n);
+    if (!n) return NULL;
+    n->ver = ver; n->gen = c->db->gen; n->ncol = sc->ndefs;
+    n->cap = (size_t)rows + (size_t)rows / 4 + 64;
+    size_t nc = (size_t)(sc->ndefs ? sc->ndefs : 1);
+    n->recs = (zchg_store_record_t **)malloc(sizeof(*n->recs) * n->cap);
+    n->dead = (uint8_t *)calloc(n->cap, 1);
+    n->cols = (val *)malloc(sizeof(val) * n->cap * nc);
+    n->th = (uint64_t *)malloc(sizeof(uint64_t) * n->cap * nc);
+    n->mcap = 16; while (n->mcap < n->cap * 2) n->mcap *= 2;
+    n->pcap = n->mcap;
+    n->mk = (long long *)malloc(sizeof(long long) * n->mcap);
+    n->mv = (uint32_t *)calloc(n->mcap, sizeof(uint32_t));
+    n->pk = (uintptr_t *)malloc(sizeof(uintptr_t) * n->pcap);
+    n->pv = (uint32_t *)calloc(n->pcap, sizeof(uint32_t));
+    if (!n->recs || !n->dead || !n->cols || !n->th || !n->mk || !n->mv || !n->pk || !n->pv) { snap_free(n); return NULL; }
+    zchg_store_record_t **tr = NULL;
+    size_t ntr = zchg_store_type_rows(st, s->tname, &tr), j = 0;
+    for (size_t row = 0; row < (size_t)rows && !bad; row++) {
+        uint64_t phi = br_u(&p, e, 8, &bad);
+        uint8_t dead = (uint8_t)br_u(&p, e, 1, &bad);
+        zchg_store_record_t *r = NULL;
+        while (!bad && j < ntr && tr[j]->deleted && tr[j]->phi_addr != phi) j++;   /* rows keep the table's order: */
+        if (!bad && j < ntr && tr[j]->phi_addr == phi) r = tr[j++];                 /* try the next row first */
+        else if (!bad) r = zchg_store_find_addr(st, phi);
+        if (!r || strncmp(r->record_type, s->tname, ZCHG_STORE_TYPE_MAX) || snap_rowof(n, r) >= 0) { bad = 1; break; }
+        snap_index(n, s->tname, row, r);
+        n->dead[row] = dead;
+        for (int ci = 0; ci < sc->ndefs && !bad; ci++) {
+            val v = v_null();
+            uint64_t h = 0;
+            int t = (int)br_u(&p, e, 1, &bad);
+            if (t == T_INT) v = v_int((long long)br_u(&p, e, 8, &bad));
+            else if (t == T_REAL) { uint64_t u = br_u(&p, e, 8, &bad); double d; memcpy(&d, &u, 8); v = v_real(d); }
+            else if (t == T_TEXT || t == T_BIG) {
+                size_t l = (size_t)br_u(&p, e, 4, &bad);
+                if (bad || (size_t)(e - p) < l) { bad = 1; break; }
+                v.t = t; v.n = l; v.s = ar_strndup(&n->txt, (const char *)p, l);
+                if (t == T_TEXT) h = khash(v.s, v.n);
+                p += l;
+            } else if (t != T_NULL) bad = 1;
+            n->cols[(size_t)ci * n->cap + row] = v;
+            n->th[(size_t)ci * n->cap + row] = h;
+        }
+        n->n = row + 1;
+    }
+    if (bad || p != e) { snap_free(n); return NULL; }
+    n->n = (size_t)rows;
+    n->kept = ver; n->haskept = 1;
+    return n;
+}
+
 /* the table's snapshot, built or brought up to date; NULL if the rows can't
  * all be decoded into the schema's columns */
 static colsnap *snap_get(ctx *c, source *s) {
@@ -2911,12 +3045,14 @@ static colsnap *snap_get(ctx *c, source *s) {
     zchg_store_t *st = c->db->store;
     uint64_t ver = zchg_store_type_version(st, s->tname);
     colsnap *n = sc->snap;
+    if (!n && !sc->snap_tried) { sc->snap_tried = 1; n = sc->snap = snap_load(c, s); }   /* v0.6: kept in snap.hdgl */
     if (n && n->gen == c->db->gen && n->ncol == sc->ndefs) {
         if (n->ver == ver) return n;
         if (snap_refresh(c, s, n, ver) == 0) return n;
     }
     snap_free(n); sc->snap = NULL;
     zchg_store_record_t **rows;
+    zchg_store_prefetch_type(st, s->tname);
     size_t nr = zchg_store_type_rows(st, s->tname, &rows);
     n = (colsnap *)calloc(1, sizeof *n);
     if (!n) return NULL;
@@ -3106,6 +3242,7 @@ static int run_level(ctx *c, int lvl) {
             }
         } else {
             zchg_store_record_t **rows;
+            zchg_store_prefetch_type(st, s->tname);
             size_t nr = zchg_store_type_rows(st, s->tname, &rows);
             int fl = lvl == 0 && c->nflt;
             for (size_t k = 0; k < nr && !stop; k++) {
@@ -3146,6 +3283,7 @@ static void discover_cols(ctx *c, int i, arena *pa) {
     zchg_store_t *st = c->db->store;
     char **cols = NULL; int n = 0, cap = 0;
     zchg_store_record_t **rows = NULL;
+    if (!s->history) zchg_store_prefetch_type(st, s->tname);
     size_t total = s->history ? s->nhist : zchg_store_type_rows(st, s->tname, &rows);
     for (size_t k = 0; k < total; k++) {
         zchg_store_record_t *r = s->history ? s->hist[k] : rows[k];
@@ -3723,7 +3861,7 @@ static long long rowid_after(long long i) { return i == 9223372036854775807LL ? 
 static int next_rowid(hdgl_db *db, schema *sc, long long *out) {
     if (!sc->rowid_known) {
         rowid_scan rs = { 0, 0 };
-        zchg_store_scan_type(db->store, sc->name, rowid_cb, &rs);
+        zchg_store_scan_type_keys(db->store, sc->name, rowid_cb, &rs);
         sc->next_rowid = rs.any ? rowid_after(rs.mx) : 1;
         sc->rowid_known = 1;
     }
@@ -4340,7 +4478,7 @@ static int exec_drop(hdgl_db *db, stmt *s, char **err) {
         snprintf(msg, sizeof msg, "no such table: %s", s->table); *err = xstrdup(msg); return HDGL_ERROR;
     }
     keylist kl = { 0 };
-    zchg_store_scan_type(db->store, sc->name, keys_cb, &kl);
+    zchg_store_scan_type_keys(db->store, sc->name, keys_cb, &kl);
     if (kl.n > 1) qsort(kl.k, kl.n, sizeof(char *), key_order);
     for (size_t i = 0; i < kl.n; i++) { w_del(db, kl.k[i]); free(kl.k[i]); }
     free(kl.k);
@@ -4414,7 +4552,15 @@ static int run_stmt(hdgl_db *db, stmt *s, arena *run, hdgl_callback cb, void *us
     return rc;
 }
 
+static int hdgl_exec_(hdgl_db *db, const char *sql, hdgl_callback cb, void *user, char **errmsg);
 int hdgl_exec(hdgl_db *db, const char *sql, hdgl_callback cb, void *user, char **errmsg) {
+    if (!db || !sql) { if (errmsg) *errmsg = NULL; return HDGL_ERROR; }
+    zchg_store_tier_enter(db->store);              /* v0.6: ECHO waits for the statement to end */
+    int rc = hdgl_exec_(db, sql, cb, user, errmsg);
+    zchg_store_tier_leave(db->store);
+    return rc;
+}
+static int hdgl_exec_(hdgl_db *db, const char *sql, hdgl_callback cb, void *user, char **errmsg) {
     if (errmsg) *errmsg = NULL;
     if (!db || !sql) return HDGL_ERROR;
     tok *t; int n;
@@ -4602,8 +4748,10 @@ int hdgl_run(hdgl_stmt *st, hdgl_callback cb, void *user, char **errmsg) {
     if (st->fast_state == 1 && st->fast_gen != st->db->gen) fast_drop(st);
     if (st->fast_state == 0) fast_init(st);
     int rc;
+    zchg_store_tier_enter(st->db->store);          /* v0.6: ECHO waits for the statement to end */
     if (st->fast_state == 1) rc = fast_run(st, cb, user, &err);
     else rc = run_stmt(st->db, &st->s, &run, cb, user, &err);
+    zchg_store_tier_leave(st->db->store);
     st->db->params = NULL; st->db->nparams = 0;
     ar_free(&run);
     if (rc == HDGL_ABORT && !err) err = xstrdup("query aborted by callback");

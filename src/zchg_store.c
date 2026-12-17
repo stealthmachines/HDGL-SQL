@@ -27,6 +27,27 @@
 #include <sys/stat.h>
 #include <time.h>
 #include "hdgl_port.h"
+#include <stdatomic.h>
+
+/* v0.6 (Spiral8): tiering, snapshot and epoch code is at the end of the file */
+static void _retire(zchg_store_t *store, void *p);
+static void _ep_publish_index(zchg_store_t *store);
+static void _ep_wbegin(zchg_store_t *store);
+static void _ep_wend(zchg_store_t *store);
+static void _ep_wlock(zchg_store_t *store);
+static void _ep_wunlock(zchg_store_t *store);
+static void _tier_wrote(zchg_store_t *store, uint32_t s, const uint8_t *p, size_t n);
+static void _tier_drop_body(zchg_store_t *store, zchg_store_record_t *r);
+static void _tier_add_hot(zchg_store_t *store, size_t n);
+static void _tier_after_boot(zchg_store_t *store, uint8_t **buf, const size_t *len);
+static uint64_t _tier_slen(zchg_store_t *store, uint32_t s);
+static int _check_blocks(zchg_store_t *store, uint32_t s, const uint8_t *buf, size_t len);
+static void _stmt_end(zchg_store_t *store);
+static int  _boot_fast(zchg_store_t *store);
+static int  _tier_init(zchg_store_t *store);
+static void _tier_free(zchg_store_t *store);
+static void _close_checkpoint(zchg_store_t *store);
+static void _epoch_free(zchg_store_t *store);
 
 int zchg_store_quiet = 0;   /* 1: no boot summary (libraries set it) */
 
@@ -106,6 +127,7 @@ typedef struct {
     uint64_t    stmt;                       /* number of the last statement signed */
     uint8_t     prev[_SG_SIGN];             /* its sign */
     uint64_t    flen;                       /* bytes of signs.hdgl in use */
+    uint64_t    last_off;                   /* v0.6: where the last statement's record starts */
     int         fd;                         /* signs.hdgl */
     int         on;                         /* signing in use (a secret is set) */
     int         bad;                        /* the database did not verify: writes refused */
@@ -198,6 +220,7 @@ static int _seal_write(zchg_store_t *store) {
     free(rec); free(d);
     if (got != (ssize_t)wn) return -1;
     se->flen = (uint64_t)at + wn;
+    se->last_off = se->flen - sz;
     se->stmt++;
     memcpy(se->prev, sign, _SG_SIGN);
     return 0;
@@ -233,6 +256,7 @@ static int _wbuf_flush(zchg_store_t *store, uint32_t s) {
     if (lseek(fd, 0, SEEK_END) < 0) return -1;
     ssize_t nw = write(fd, wb->data, wb->len);
     int ok = (nw == (ssize_t)wb->len) ? 0 : -1;
+    if (ok == 0) _tier_wrote(store, s, wb->data, wb->len);
     wb->len   = 0;
     wb->count = 0;
     return ok;
@@ -373,9 +397,11 @@ static int _index_rehash(zchg_store_t *store) {
         *slot = store->index[i];
     }
 
-    free(store->index);
+    zchg_store_record_t **old = store->index;
     store->index     = new_index;
     store->index_cap = new_cap;
+    _ep_publish_index(store);                   /* readers move to the new array; the old one is retired */
+    _retire(store, old);
     return ZCHG_OK;
 }
 
@@ -476,7 +502,9 @@ typedef struct {
     zchg_store_record_t **log;      /* the row behind each bump since log_from (NULL: a row left the type) */
     size_t                nlog, logcap;
     uint64_t              log_from;
+    size_t                ncold;    /* v0.6: live rows whose body is in S- */
 } _type_list_t;
+static void _prefetch(zchg_store_t *store, _type_list_t *tl);
 
 #define _TYPE_LOG_MAX 65536
 static void _type_note(_type_list_t *t, zchg_store_record_t *r) {
@@ -582,25 +610,26 @@ static void _rec_slabs_free(zchg_store_t *store) {
 static int _index_apply(zchg_store_t *store, uint32_t strand, uint64_t phi_addr,
                         const char *type, const char *ref, char *key, int tomb,
                         char *json, size_t json_len, uint64_t ts, double authority,
-                        int ema_on_existing)
+                        int ema_on_existing, uint64_t foff, uint32_t flen)
 {
     if (_index_maybe_rehash(store) != ZCHG_OK) { free(key); free(json); return ZCHG_ERR_INDEX_OOM; }
     zchg_store_record_t **slot = _index_slot(store->index, store->index_cap, phi_addr);
     if (!slot) { free(key); free(json); return ZCHG_ERR; }
 
     zchg_store_record_t *r = *slot;
-    int was_new = (r == NULL);
+    int was_new = (r == NULL), fresh = 0;
     char new_type[ZCHG_STORE_TYPE_MAX + 1] = {0};
     if (type) memcpy(new_type, type, strnlen(type, ZCHG_STORE_TYPE_MAX));
+    _ep_wbegin(store);                            /* readers of a shared store see the change as one */
     if (r && strncmp(r->record_type, new_type, ZCHG_STORE_TYPE_MAX) != 0) _type_remove(store, r);
     else if (r) was_new = -1;                     /* same type: already listed */
     if (r == NULL) {
         r = _rec_alloc(store);
-        if (!r) { free(key); free(json); return ZCHG_ERR; }
+        if (!r) { _ep_wend(store); free(key); free(json); return ZCHG_ERR; }
         r->phi_addr  = phi_addr;
         r->strand_id = strand;
         r->deleted   = 1;               /* counted live below */
-        *slot = r;
+        fresh = 1;                      /* goes into its slot once it is whole */
         store->index_used++;
     } else if (ema_on_existing) {
         authority = ZCHG_STORE_EMA_ALPHA * 1.0
@@ -610,22 +639,29 @@ static int _index_apply(zchg_store_t *store, uint32_t strand, uint64_t phi_addr,
     if (r->deleted && !tomb) store->strands[strand].record_count++;
     if (!r->deleted && tomb && store->strands[strand].record_count)
         store->strands[strand].record_count--;
-    r->deleted = (uint8_t)(tomb ? 1 : 0);
+    _tier_drop_body(store, r);                    /* the old body and column cache */
+    __atomic_store_n(&r->deleted, (uint8_t)(tomb ? 1 : 0), __ATOMIC_RELAXED);
 
-    free(r->payload);
-    if (r->_cols) { free(r->_cols); r->_cols = NULL; }
     if (key) { free(r->key); r->key = key; }   /* a v0.2 frame keeps any key we had */
     memset(r->record_type, 0, sizeof(r->record_type));
     memset(r->lattice_ref, 0, sizeof(r->lattice_ref));
     if (type) memcpy(r->record_type, type, strnlen(type, ZCHG_STORE_TYPE_MAX));
     if (ref)  memcpy(r->lattice_ref, ref, strnlen(ref, 16));
     r->authority_w = authority;
-    r->payload     = json;
-    r->payload_len = json_len;
+    __atomic_store_n(&r->payload_len, json_len, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->payload, json, __ATOMIC_RELAXED);
     r->last_ts     = ts;
-    if (was_new != -1) { if (_type_add(store, r) != 0) return ZCHG_ERR; }
+    r->frame_off   = foff;
+    r->frame_len   = flen;
+    r->echo_w      = (float)authority;
+    __atomic_store_n(&r->tier, (uint8_t)ZCHG_TIER_HOT, __ATOMIC_RELAXED);
+    _tier_add_hot(store, json_len);
+    if (fresh) __atomic_store_n(slot, r, __ATOMIC_RELEASE);
+    int rc = ZCHG_OK;
+    if (was_new != -1) { if (_type_add(store, r) != 0) rc = ZCHG_ERR; }
     else { _type_list_t *t = _type_list(store, r->record_type, 0); if (t) _type_note(t, r); }
-    return ZCHG_OK;
+    _ep_wend(store);
+    return rc;
 }
 
 /* ============================================================================
@@ -689,12 +725,12 @@ static int _legacy_ok(const zchg_store_t *store, const _fr_t *f) {
     return zchg_hmac_verify_frame(&frame, store->cluster_secret, store->secret_len) == 0;
 }
 
-/* load the first `len` bytes of a strand into the index */
-static void _load_strand(zchg_store_t *store, uint32_t strand_id, const uint8_t *buf, size_t len) {
-    size_t off = 0;
+/* load `len` bytes of a strand (they start at byte `base` of the file) into the index */
+static void _load_strand(zchg_store_t *store, uint32_t strand_id, const uint8_t *buf, size_t len, uint64_t base) {
+    size_t off = 0, at = 0;
     _fr_t f;
     uint64_t frame_count = 0;
-    while (_next_frame(buf, len, &off, &f)) {
+    while ((at = off), _next_frame(buf, len, &off, &f)) {
         if (f.type != ZCHG_FRAME_STORE || f.payload_len == 0) continue;
         frame_count++;
         char    rec_type[ZCHG_STORE_TYPE_MAX + 1];
@@ -705,7 +741,8 @@ static void _load_strand(zchg_store_t *store, uint32_t strand_id, const uint8_t 
         if (_decode_payload(f.payload, f.payload_len, rec_type, rec_ref, &rec_key, &rec_tomb,
                             &rec_json, &rec_json_len) != 0) continue;
         _index_apply(store, strand_id, _ADDR_JOIN(f.addr_lo, f.addr_hi), rec_type, rec_ref, rec_key,
-                     rec_tomb, rec_json, rec_json_len, f.timestamp, _FP_TO_W(f.reserved), 1);
+                     rec_tomb, rec_json, rec_json_len, f.timestamp, _FP_TO_W(f.reserved), 1,
+                     base + at, (uint32_t)(off - at));
     }
     store->strands[strand_id].frame_count += frame_count;
 }
@@ -727,18 +764,17 @@ static uint8_t *_read_all(int fd, size_t *len) {
     return buf;
 }
 
-/* check signs.hdgl record by record against the strands.
- * 1: every whole record matches (vlen = the signed lengths, *flen = the bytes
- * of the file in use; a torn last record is left out); 0: something does not */
-static int _signs_check(zchg_store_t *store, const uint8_t *f, size_t fl, uint8_t **buf, size_t *len) {
+/* walk signs.hdgl records from `off` of f (f starts at byte fbase of the
+ * file) against the strand bytes in buf[s] (which start at byte base[s] of
+ * strand s, len[s] of them), from the state in the seal (stmt, prev, vlen).
+ * 1: every whole record matches; *end = where the walk stopped (a torn last
+ * record is left out); 0: something does not */
+static int _signs_walk(zchg_store_t *store, const uint8_t *f, size_t fl, size_t off, uint64_t fbase,
+                       uint8_t **buf, const uint64_t *base, size_t *len, size_t *end) {
     _seal_t *se = (_seal_t *)store->_seal;
     uint32_t n = store->strand_count;
-    for (uint32_t s = 0; s < n; s++) se->vlen[s] = 0;
-    se->stmt = 0; memset(se->prev, 0, _SG_SIGN); se->flen = 0;
-    if (fl < _SG_HDR) return 0;
-    if (memcmp(f, _SG_MAGIC, 8) != 0 || _get32(f + 8) != _SG_VER || _get32(f + 12) != n) return 0;
-    size_t off = _SG_HDR;
     uint64_t (*d)[2] = malloc(sizeof(*d) * (size_t)n);
+    *end = off;
     if (!d) return 0;
     int ok = 1;
     while (off < fl) {
@@ -760,11 +796,12 @@ static int _signs_check(zchg_store_t *store, const uint8_t *f, size_t fl, uint8_
             const uint8_t *e = r + 12 + 20 * (size_t)i;
             uint32_t s = _get32(e);
             uint64_t start = _get64(e + 4), l = _get64(e + 12);
-            if (s >= n || (i && s <= last) || start != se->vlen[s] || l == 0 || start + l > len[s] || start + l < start) { ok = 0; break; }
+            if (s >= n || (i && s <= last) || start != se->vlen[s] || l == 0 || start < base[s] ||
+                start + l > base[s] + len[s] || start + l < start) { ok = 0; break; }
             last = s;
             _sstrand_t x;
             _sstrand_begin(&se->key, &x, s, start);
-            _sstrand_feed(&se->key, &x, buf[s] + start, (size_t)l);
+            _sstrand_feed(&se->key, &x, buf[s] + (start - base[s]), (size_t)l);
             _sstrand_final(&se->key, &x, d[i]);
         }
         if (!ok) break;
@@ -777,10 +814,30 @@ static int _signs_check(zchg_store_t *store, const uint8_t *f, size_t fl, uint8_
             se->vlen[_get32(e)] = _get64(e + 4) + _get64(e + 12);
         }
         se->stmt++; memcpy(se->prev, sign, _SG_SIGN);
+        se->last_off = fbase + off;
         off += sz;
     }
     free(d);
-    se->flen = off;
+    *end = off;
+    return ok;
+}
+
+/* check signs.hdgl record by record against the strands.
+ * 1: every whole record matches (vlen = the signed lengths, *flen = the bytes
+ * of the file in use; a torn last record is left out); 0: something does not */
+static int _signs_check(zchg_store_t *store, const uint8_t *f, size_t fl, uint8_t **buf, size_t *len) {
+    _seal_t *se = (_seal_t *)store->_seal;
+    uint32_t n = store->strand_count;
+    for (uint32_t s = 0; s < n; s++) se->vlen[s] = 0;
+    se->stmt = 0; memset(se->prev, 0, _SG_SIGN); se->flen = 0; se->last_off = 0;
+    if (fl < _SG_HDR) return 0;
+    if (memcmp(f, _SG_MAGIC, 8) != 0 || _get32(f + 8) != _SG_VER || _get32(f + 12) != n) return 0;
+    uint64_t *zero = calloc(n, sizeof *zero);
+    if (!zero) return 0;
+    size_t end = _SG_HDR;
+    int ok = _signs_walk(store, f, fl, _SG_HDR, 0, buf, zero, len, &end);
+    free(zero);
+    se->flen = end;
     return ok;
 }
 
@@ -795,6 +852,7 @@ static int _signs_check(zchg_store_t *store, const uint8_t *f, size_t fl, uint8_
  *     nothing              - a new store
  *   otherwise            - load nothing, refuse writes */
 static int _boot(zchg_store_t *store) {
+    if (_boot_fast(store)) return 0;               /* v0.6: from snap.hdgl, checking only what came after it */
     uint32_t n = store->strand_count;
     uint8_t **buf = calloc(n, sizeof *buf);
     size_t *len = calloc(n, sizeof *len);
@@ -807,7 +865,7 @@ static int _boot(zchg_store_t *store) {
     }
     _seal_t *se = (_seal_t *)store->_seal;
     if (!se) {
-        for (uint32_t s = 0; s < n; s++) _load_strand(store, s, buf[s], len[s]);
+        for (uint32_t s = 0; s < n; s++) _load_strand(store, s, buf[s], len[s], 0);
         goto out;
     }
     f = _read_all(se->fd, &fl);
@@ -843,7 +901,7 @@ static int _boot(zchg_store_t *store) {
         struct stat st;
         if (fstat(store->strand_fd[s], &st) == 0 && (uint64_t)st.st_size > len[s])
             if (ftruncate(store->strand_fd[s], (off_t)len[s]) != 0) rc = -1;
-        _load_strand(store, s, buf[s], len[s]);
+        _load_strand(store, s, buf[s], len[s], 0);
     }
     se->dirty = 0;
     if (adopt) {                                   /* sign what was there as statement 1 */
@@ -851,6 +909,7 @@ static int _boot(zchg_store_t *store) {
         if (_seal_write(store) != 0) rc = -1;
     }
 out:
+    _tier_after_boot(store, buf, len);
     for (uint32_t s = 0; s < n; s++) free(buf[s]);
     free(buf); free(len); free(f);
     return rc;
@@ -976,6 +1035,7 @@ int zchg_store_open_ex(zchg_store_t *store,
     }
 
     /* Boot: check every statement's sign, load the lattice */
+    if (_tier_init(store) != 0) goto fail;
     if (_boot(store) != 0) goto fail;
     if (store->_seal && ((_seal_t *)store->_seal)->bad)
         fprintf(stderr, "[HDGL-sql] %s does not match its signs (wrong secret or altered bytes): "
@@ -1002,6 +1062,7 @@ fail:
     if (store->strand_fd)
         for (uint32_t s = 0; s < strand_count; s++) if (store->strand_fd[s] > 0) close(store->strand_fd[s]);
     _seal_free(store);
+    _tier_free(store);
     free(store->strand_fd); store->strand_fd = NULL;
     free(store->strands);   store->strands   = NULL;
     free(store->index);     store->index     = NULL;
@@ -1028,6 +1089,7 @@ int zchg_store_open(zchg_store_t *store,
 
 void zchg_store_close(zchg_store_t *store) {
     if (!store) return;
+    _close_checkpoint(store);                  /* v0.6: snap.hdgl, when anything changed */
 
     _strand_wbuf_t *wbuf = (_strand_wbuf_t *)store->_wbuf;
 
@@ -1063,6 +1125,8 @@ void zchg_store_close(zchg_store_t *store) {
         free(store->_types);
         store->_types = NULL; store->_ntypes = store->_types_cap = 0;
     }
+    _tier_free(store);
+    _epoch_free(store);
     free(store->strand_fd); store->strand_fd = NULL;
     free(store->strands);   store->strands   = NULL;
     free(store->_wbuf);     store->_wbuf     = NULL;
@@ -1076,7 +1140,9 @@ void zchg_store_close(zchg_store_t *store) {
 
 int zchg_store_flush(zchg_store_t *store) {
     if (!store || !store->_wbuf) return -1;
-    return _flush_all(store);
+    int rc = _flush_all(store);
+    if (store->batch == 0) _stmt_end(store);
+    return rc;
 }
 
 /* ============================================================================
@@ -1110,9 +1176,9 @@ int zchg_store_put_phi_own(zchg_store_t *store, char *key, uint64_t phi_addr,
     return _put_frame_phi(store, key, phi_addr, 1, record_type, lattice_ref, 0, payload, payload_len, 1);
 }
 
-static int _put_frame_phi(zchg_store_t *store, const char *key, uint64_t phi_addr, int have_phi,
-                          const char *record_type, const char *lattice_ref, int tomb,
-                          const char *payload, size_t payload_len, int own)
+static int _put_frame_phi_w(zchg_store_t *store, const char *key, uint64_t phi_addr, int have_phi,
+                            const char *record_type, const char *lattice_ref, int tomb,
+                            const char *payload, size_t payload_len, int own)
 {
     /* own: key and payload are malloc'd, NUL-terminated, and become the
      * record's own copies (freed here on any failure) */
@@ -1147,6 +1213,8 @@ static int _put_frame_phi(zchg_store_t *store, const char *key, uint64_t phi_add
     size_t ref_len  = lattice_ref ? strnlen(lattice_ref, 16) : 0;
     size_t key_len  = strnlen(key, ZCHG_STORE_KEY_MAX);
     size_t enc_len  = 1 + type_len + 1 + ref_len + 2 + key_len + payload_len;
+    uint64_t foff = _tier_slen(store, strand) + wbuf->len;   /* v0.6: where this frame lands */
+    uint32_t flen = (uint32_t)(sizeof(_sframe_hdr_t) + enc_len);
     uint8_t *at = _wbuf_reserve(store, strand, sizeof(_sframe_hdr_t) + enc_len);
     if (!at) _PF_FAIL(ZCHG_ERR);
     uint8_t *enc = at + sizeof(_sframe_hdr_t), *q = enc;
@@ -1189,7 +1257,7 @@ static int _put_frame_phi(zchg_store_t *store, const char *key, uint64_t phi_add
     if (record_type) memcpy(tbuf, record_type, strnlen(record_type, ZCHG_STORE_TYPE_MAX));
     if (lattice_ref) memcpy(rbuf, lattice_ref, strnlen(lattice_ref, 16));
     rc = _index_apply(store, strand, phi_addr, tbuf, rbuf, kcopy, tomb,
-                      jcopy, payload_len, h.timestamp, new_w, 0);
+                      jcopy, payload_len, h.timestamp, new_w, 0, foff, flen);
     if (rc != ZCHG_OK) return rc;
 
     zchg_strand_signal_t *sig = &store->strands[strand];
@@ -1197,8 +1265,20 @@ static int _put_frame_phi(zchg_store_t *store, const char *key, uint64_t phi_add
                        + (1.0 - ZCHG_STORE_EMA_ALPHA) * sig->authority_w;
     sig->frame_count++;
     store->total_puts++;
+    if (store->batch == 0) _stmt_end(store);       /* an autocommit put is a statement */
     return ZCHG_OK;
 #undef _PF_FAIL
+}
+
+static int _put_frame_phi(zchg_store_t *store, const char *key, uint64_t phi_addr, int have_phi,
+                          const char *record_type, const char *lattice_ref, int tomb,
+                          const char *payload, size_t payload_len, int own)
+{
+    _ep_wlock(store);                              /* one writer at a time on a shared store */
+    int rc = _put_frame_phi_w(store, key, phi_addr, have_phi, record_type, lattice_ref, tomb,
+                              payload, payload_len, own);
+    _ep_wunlock(store);
+    return rc;
 }
 
 int zchg_store_put(zchg_store_t *store,
@@ -1225,14 +1305,16 @@ zchg_store_record_t* zchg_store_get(zchg_store_t *store, const char *key) {
     uint64_t phi_addr = zchg_compute_phi_tau(key, strlen(key));
     store->total_gets++;
     zchg_store_record_t *r = _index_find(store->index, store->index_cap, phi_addr);
-    return (r && !r->deleted) ? r : NULL;
+    if (!r || r->deleted || zchg_store_touch(store, r) != 0) return NULL;
+    return r;
 }
 
 zchg_store_record_t* zchg_store_get_by_addr(zchg_store_t *store, uint64_t phi_addr) {
     if (!store) return NULL;
     store->total_gets++;
     zchg_store_record_t *r = _index_find(store->index, store->index_cap, phi_addr);
-    return (r && !r->deleted) ? r : NULL;
+    if (!r || r->deleted || zchg_store_touch(store, r) != 0) return NULL;
+    return r;
 }
 
 /* ============================================================================
@@ -1254,7 +1336,8 @@ int zchg_store_scan(zchg_store_t *store,
 {
     if (!store || !cb) return -1;
     for (uint32_t i = 0; i < store->index_cap; i++) {
-        if (store->index[i] && !store->index[i]->deleted) cb(store->index[i], user);
+        if (store->index[i] && !store->index[i]->deleted && zchg_store_touch(store, store->index[i]) == 0)
+            cb(store->index[i], user);
     }
     return 0;
 }
@@ -1263,6 +1346,18 @@ int zchg_store_scan_type(zchg_store_t *store,
                           const char *record_type,
                           void (*cb)(zchg_store_record_t *, void *),
                           void *user)
+{
+    if (!store || !cb || !record_type) return -1;
+    zchg_store_prefetch_type(store, record_type);
+    zchg_store_record_t **rows;
+    size_t n = zchg_store_type_rows(store, record_type, &rows);
+    for (size_t i = 0; i < n; i++)
+        if (!rows[i]->deleted && zchg_store_touch(store, rows[i]) == 0) cb(rows[i], user);
+    return 0;
+}
+
+int zchg_store_scan_type_keys(zchg_store_t *store, const char *record_type,
+                              void (*cb)(zchg_store_record_t *, void *), void *user)
 {
     if (!store || !cb || !record_type) return -1;
     zchg_store_record_t **rows;
@@ -1283,7 +1378,8 @@ int zchg_store_scan_ref(zchg_store_t *store,
              (unsigned long long)parent_phi_addr);
     for (uint32_t i = 0; i < store->index_cap; i++) {
         if (store->index[i] && !store->index[i]->deleted &&
-            strncmp(store->index[i]->lattice_ref, ref_hex, 16) == 0) {
+            strncmp(store->index[i]->lattice_ref, ref_hex, 16) == 0 &&
+            zchg_store_touch(store, store->index[i]) == 0) {
             cb(store->index[i], user);
         }
     }
@@ -1330,6 +1426,7 @@ int zchg_store_frames(zchg_store_t *store, uint64_t phi_filter, const char *type
         size_t len;
         uint8_t *buf = _read_all(store->strand_fd[s], &len);
         if (!buf) return -1;
+        if (_check_blocks(store, s, buf, len) != 0) { free(buf); return -1; }   /* v0.6: history bytes a fast open did not reread */
         size_t off = 0; _fr_t f;
         while (_next_frame(buf, len, &off, &f)) {
             if (f.type != ZCHG_FRAME_STORE || f.payload_len == 0) continue;
@@ -1383,6 +1480,1178 @@ void zchg_store_batch_begin(zchg_store_t *store) { if (store) { if (!store->batc
 
 int zchg_store_batch_end(zchg_store_t *store) {
     if (!store || store->batch == 0) return -1;
-    if (--store->batch == 0) return zchg_store_flush(store);
+    if (--store->batch == 0) return zchg_store_flush(store);   /* flush ends the statement */
+    return 0;
+}
+
+/* ============================================================================
+ * v0.6  S+ / S- tiering (Spiral8)
+ * ============================================================================
+ * S+ is what sits in memory: a record's JSON body (payload) and the decoded
+ * column cache the SQL layer hangs on it. S- is the strand files. Every
+ * record remembers where its latest frame starts (frame_off) and how long it
+ * is (frame_len), so a record can drop its body to S- and fetch it back with
+ * one read of that frame.
+ *
+ * The record itself (key, type, phi_addr, authority, deleted) always stays in
+ * memory: the SQL layer holds record pointers, and lookups and type scans
+ * never need the body.
+ *
+ * ECHO: each record in S+ carries a weight (echo_w), set from its authority
+ * when it is written or loaded. When S+ holds more than the budget, a clock
+ * hand walks the records and contracts each weight, w <- w / phi; a record
+ * whose weight falls under the floor (1/phi^8) goes to S-. A fault-in back to
+ * S+ boosts the weight by the store's EMA (w <- 0.3 + 0.7 w). The authority
+ * written into frames is never touched by ECHO, so the bytes on disk are the
+ * same with or without a budget.
+ *
+ * Nothing is evicted while a statement runs: ECHO runs when the last
+ * statement in flight ends (zchg_store_tier_leave), when an autocommit put
+ * ends, and at zchg_store_batch_end / zchg_store_flush. A record pointer the
+ * caller got from zchg_store_get keeps its body until then.
+ * ------------------------------------------------------------------------- */
+
+#define _INV_PHI   0.6180339887498949       /* w / phi */
+#define _ECHO_FLOOR 0.02128623625220997f    /* 1 / phi^8 */
+
+typedef struct { char name[64]; uint8_t *data; size_t len; } _blob_t;
+
+typedef struct {
+    uint64_t *slen;                         /* bytes of each strand on disk (frames past this are still buffered) */
+    size_t    hot_bytes;                    /* payload bytes of records in S+ */
+    size_t    budget;                       /* 0 = no limit */
+    float     floor;
+    _rec_slab_t *hand; size_t hand_pos;     /* the ECHO clock hand */
+    int       hold;                         /* statements in flight (nothing is evicted meanwhile) */
+    uint64_t  faults, evictions, steps, cold;
+    int       fast;                         /* opened from snap.hdgl */
+    uint64_t  snap_stmt;                    /* the statement it was taken at */
+    int       dirty;                        /* the next close writes a checkpoint */
+    int       snap_on;                      /* HDGL_SNAP=0 turns checkpoints off */
+    _blob_t  *in;  size_t nin;              /* named blobs loaded from snap.hdgl */
+    _blob_t  *out; size_t nout;             /* blobs for the next checkpoint */
+    struct _sdig *dig;                      /* per strand: block marks (see "block marks") */
+    hdgl_phimix_key_t dk;                   /* their key: the store's secret */
+    int       warned;
+} _tier_t;
+
+/* ---- Cassini parity epochs (one writer, many readers) ---------------------
+ * The epoch is a Fibonacci pair (A, B) -> (B, A + B). Cassini's identity
+ * N = B^2 - AB - A^2 = +-1 holds mod 2^64 and flips sign at every step; the
+ * parity of the epoch is the sign of N (0 for +1, 1 for -1). Readers count
+ * themselves into the parity they enter under. The writer retires what it
+ * replaces (bodies, column caches, old index arrays) instead of freeing it;
+ * at the end of a statement it steps the pair (N changes sign), waits for
+ * the old parity's readers to leave, and frees what was retired.
+ * wseq is odd while a record is being changed: a reader copies a body and
+ * takes it only if wseq was even and unchanged around the read.
+ * ------------------------------------------------------------------------- */
+typedef struct { zchg_store_record_t **slot; uint32_t cap; } _zidx_t;
+typedef struct { _Atomic uint64_t n; char pad[56]; } _ep_ctr_t;
+typedef struct {
+    _Atomic(_zidx_t *) cur;                 /* the index readers use */
+    _Atomic uint64_t A, B;                  /* Fibonacci epoch pair */
+    _Atomic unsigned par;                   /* sign of N: 0 = +1, 1 = -1 */
+    _ep_ctr_t active[2];                    /* readers in each parity */
+    _Atomic uint64_t wseq;                  /* odd: a record is being changed */
+    atomic_flag wlock;                      /* one writer */
+    atomic_flag flock;                      /* record changes (writer, ECHO, a reader's fault-in) */
+    void   **ret; size_t nret, cret;        /* retired, freed after the parity flips */
+    uint64_t flips;
+} _epoch_t;
+
+static inline void _relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+static inline void _spin_lock(atomic_flag *f) { while (atomic_flag_test_and_set_explicit(f, memory_order_acquire)) _relax(); }
+static inline void _spin_unlock(atomic_flag *f) { atomic_flag_clear_explicit(f, memory_order_release); }
+
+/* the sign of N = B^2 - AB - A^2 (mod 2^64) as a parity bit */
+static unsigned _cassini_parity(uint64_t a, uint64_t b) {
+    uint64_t n = b * b - a * b - a * a;
+    return n == 1 ? 0u : 1u;
+}
+
+/* record changes: bracket them so readers can tell (shared stores only) */
+static inline void _ep_wbegin(zchg_store_t *store) {
+    _epoch_t *e = (_epoch_t *)store->_epoch;
+    if (!e) return;
+    _spin_lock(&e->flock);
+    atomic_fetch_add_explicit(&e->wseq, 1, memory_order_acq_rel);
+}
+static inline void _ep_wend(zchg_store_t *store) {
+    _epoch_t *e = (_epoch_t *)store->_epoch;
+    if (!e) return;
+    atomic_fetch_add_explicit(&e->wseq, 1, memory_order_release);
+    _spin_unlock(&e->flock);
+}
+
+/* free now, or once no reader can hold it */
+static void _retire(zchg_store_t *store, void *p) {
+    if (!p) return;
+    _epoch_t *e = (_epoch_t *)store->_epoch;
+    if (!e) { free(p); return; }
+    if (e->nret == e->cret) {
+        size_t nc = e->cret ? e->cret * 2 : 256;
+        void **n = (void **)realloc(e->ret, sizeof(void *) * nc);
+        if (!n) {                           /* no room to defer: wait for readers now */
+            while (atomic_load(&e->active[0].n) || atomic_load(&e->active[1].n)) _relax();
+            free(p); return;
+        }
+        e->ret = n; e->cret = nc;
+    }
+    e->ret[e->nret++] = p;
+}
+
+/* step the pair; wait for the readers of the parity just left; free the retired */
+static void _ep_turn(zchg_store_t *store) {
+    _epoch_t *e = (_epoch_t *)store->_epoch;
+    if (!e || !e->nret) return;
+    unsigned old = atomic_load_explicit(&e->par, memory_order_seq_cst);
+    uint64_t a = atomic_load(&e->A), b = atomic_load(&e->B);
+    atomic_store(&e->A, b); atomic_store(&e->B, a + b);
+    unsigned np = _cassini_parity(b, a + b);              /* N changes sign */
+    atomic_store_explicit(&e->par, np, memory_order_seq_cst);
+    e->flips++;
+    while (atomic_load_explicit(&e->active[old].n, memory_order_seq_cst)) _relax();
+    for (size_t i = 0; i < e->nret; i++) free(e->ret[i]);
+    e->nret = 0;
+}
+
+unsigned zchg_store_read_enter(zchg_store_t *store) {
+    _epoch_t *e = store ? (_epoch_t *)store->_epoch : NULL;
+    if (!e) return 0;
+    for (;;) {
+        unsigned p = atomic_load_explicit(&e->par, memory_order_seq_cst);
+        atomic_fetch_add_explicit(&e->active[p].n, 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&e->par, memory_order_seq_cst) == p) return p;
+        atomic_fetch_sub_explicit(&e->active[p].n, 1, memory_order_release);
+    }
+}
+void zchg_store_read_exit(zchg_store_t *store, unsigned parity) {
+    _epoch_t *e = store ? (_epoch_t *)store->_epoch : NULL;
+    if (e) atomic_fetch_sub_explicit(&e->active[parity & 1].n, 1, memory_order_release);
+}
+
+int zchg_store_share(zchg_store_t *store) {
+    if (!store) return -1;
+    if (store->_epoch) return 0;
+    _epoch_t *e = (_epoch_t *)calloc(1, sizeof *e);
+    _zidx_t *ix = (_zidx_t *)malloc(sizeof *ix);
+    if (!e || !ix) { free(e); free(ix); return -1; }
+    ix->slot = store->index; ix->cap = store->index_cap;
+    atomic_init(&e->cur, ix);
+    atomic_init(&e->A, 0); atomic_init(&e->B, 1);
+    atomic_init(&e->par, _cassini_parity(0, 1));
+    atomic_init(&e->active[0].n, 0); atomic_init(&e->active[1].n, 0);
+    atomic_init(&e->wseq, 0);
+    atomic_flag_clear(&e->wlock); atomic_flag_clear(&e->flock);
+    store->_epoch = e;
+    return 0;
+}
+
+void zchg_store_epoch(zchg_store_t *store, uint64_t *a, uint64_t *b, int *parity) {
+    _epoch_t *e = store ? (_epoch_t *)store->_epoch : NULL;
+    uint64_t A = e ? atomic_load(&e->A) : 0, B = e ? atomic_load(&e->B) : 1;
+    if (a) *a = A;
+    if (b) *b = B;
+    if (parity) *parity = (int)_cassini_parity(A, B);
+}
+
+/* the index readers see changes with every rehash */
+static void _ep_publish_index(zchg_store_t *store) {
+    _epoch_t *e = (_epoch_t *)store->_epoch;
+    if (!e) return;
+    _zidx_t *ix = (_zidx_t *)malloc(sizeof *ix);
+    if (!ix) abort();
+    ix->slot = store->index; ix->cap = store->index_cap;
+    _zidx_t *old = atomic_exchange_explicit(&e->cur, ix, memory_order_acq_rel);
+    _retire(store, old);
+}
+
+static void _epoch_free(zchg_store_t *store) {
+    _epoch_t *e = (_epoch_t *)store->_epoch;
+    if (!e) return;
+    for (size_t i = 0; i < e->nret; i++) free(e->ret[i]);
+    free(e->ret);
+    free(atomic_load(&e->cur));
+    free(e);
+    store->_epoch = NULL;
+}
+
+/* ---- tier bookkeeping ---------------------------------------------------- */
+
+static _type_list_t *_type_of(zchg_store_t *store, const zchg_store_record_t *r) {
+    return _type_list(store, r->record_type, 0);
+}
+static void _cold_count(zchg_store_t *store, zchg_store_record_t *r, int d) {
+    _type_list_t *t = _type_of(store, r);
+    if (t) t->ncold = (size_t)((long long)t->ncold + d);
+    ((_tier_t *)store->_tier)->cold = (uint64_t)((long long)((_tier_t *)store->_tier)->cold + d);
+}
+
+__attribute__((noinline)) static size_t _pread_full(int fd, uint8_t *buf, size_t n, uint64_t off) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t k = pread(fd, buf + got, n - got, (off_t)(off + got));
+        if (k <= 0) break;
+        got += (size_t)k;
+    }
+    return got;
+}
+
+/* ---- block marks -----------------------------------------------------------
+ * A fast open does not reread the bytes before the snapshot, so every 4 KiB
+ * block of every strand has an 8-byte mark (the phi-mix chain under the
+ * store's secret, lane = strand and block number) kept in snap.hdgl. A block
+ * is checked against its mark the first time any of its bytes are read back
+ * (fault-in, prefetch); a block that does not match makes the store refuse
+ * writes, as an altered byte does at a full open, and the read fails. Marks
+ * are made as bytes are written and at a full open; the last, unfinished
+ * block of a strand is kept in memory and is never read back unchecked.
+ * ------------------------------------------------------------------------- */
+#define _BLK 4096u
+typedef struct _sdig { uint64_t *dg; uint8_t *ok; size_t n, cap; uint8_t part[_BLK]; size_t plen; } _sdig_t;
+
+static uint64_t _blk_mark(const hdgl_phimix_key_t *K, uint32_t s, uint64_t idx, const uint8_t *p, size_t n) {
+    hdgl_phimix_chain_t c;
+    uint64_t d[2];
+    hdgl_phimix_chain_init(&c, K, ((uint64_t)s << 40) | idx);
+    hdgl_phimix_chain_feed(&c, K, p, n);
+    hdgl_phimix_chain_final(&c, K, (uint64_t)n, d);
+    return d[0] ^ d[1];
+}
+static int _dig_push(_sdig_t *g, uint64_t v, uint8_t ok) {
+    if (g->n == g->cap) {
+        size_t nc = g->cap ? g->cap * 2 : 64;
+        uint64_t *a = (uint64_t *)realloc(g->dg, sizeof(uint64_t) * nc);
+        if (!a) return -1;
+        g->dg = a;
+        uint8_t *b = (uint8_t *)realloc(g->ok, nc);
+        if (!b) return -1;
+        g->ok = b; g->cap = nc;
+    }
+    g->dg[g->n] = v; g->ok[g->n] = ok; g->n++;
+    return 0;
+}
+static void _dig_feed(_tier_t *t, uint32_t s, const uint8_t *p, size_t n) {
+    _sdig_t *g = &t->dig[s];
+    while (n) {
+        if (g->plen == 0 && n >= _BLK) {               /* whole blocks straight from the caller */
+            _dig_push(g, _blk_mark(&t->dk, s, g->n, p, _BLK), 1);
+            p += _BLK; n -= _BLK;
+            continue;
+        }
+        size_t k = _BLK - g->plen;
+        if (k > n) k = n;
+        memcpy(g->part + g->plen, p, k); g->plen += k; p += k; n -= k;
+        if (g->plen == _BLK) { _dig_push(g, _blk_mark(&t->dk, s, g->n, g->part, _BLK), 1); g->plen = 0; }
+    }
+}
+static void _dig_reset(_tier_t *t, uint32_t n) {
+    for (uint32_t s = 0; s < n; s++) { t->dig[s].n = 0; t->dig[s].plen = 0; }
+}
+static void _dig_fail(zchg_store_t *store, uint32_t s, uint64_t blk) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    _seal_t *se = (_seal_t *)store->_seal;
+    if (se) se->bad = 1;
+    if (!t->warned && !zchg_store_quiet && !getenv("HDGL_QUIET"))
+        fprintf(stderr, "[HDGL-sql] %s: strand %u block %llu does not match its mark (altered bytes): writes refused\n",
+                store->store_dir, s, (unsigned long long)blk);
+    t->warned = 1;
+}
+
+/* bytes [off, off + n) of strand s, every whole block they touch checked
+ * against its mark first. 0 ok, -1 read error or a block that does not match */
+static int _read_checked(zchg_store_t *store, uint32_t s, uint64_t off, uint8_t *out, size_t n) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    _sdig_t *g = &t->dig[s];
+    uint64_t b0 = off / _BLK, b1 = (off + n + _BLK - 1) / _BLK;   /* blocks [b0, b1) */
+    int need = 0;
+    for (uint64_t b = b0; b < b1 && b < g->n; b++) if (!g->ok[b]) { need = 1; break; }
+    if (!need) return _pread_full(store->strand_fd[s], out, n, off) == n ? 0 : -1;
+    uint64_t from = b0 * _BLK, to = b1 * _BLK;
+    if (to > t->slen[s]) to = t->slen[s];
+    if (to < off + n) return -1;
+    size_t span = (size_t)(to - from);
+    uint8_t *w = (uint8_t *)malloc(span ? span : 1);
+    if (!w) return -1;
+    int rc = _pread_full(store->strand_fd[s], w, span, from) == span ? 0 : -1;
+    for (uint64_t b = b0; rc == 0 && b < b1 && b < g->n; b++) {
+        if (g->ok[b]) continue;
+        if (_blk_mark(&t->dk, s, b, w + (size_t)((b - b0) * _BLK), _BLK) != g->dg[b]) { _dig_fail(store, s, b); rc = -1; break; }
+        g->ok[b] = 1;
+    }
+    if (rc == 0) memcpy(out, w + (size_t)(off - from), n);
+    free(w);
+    return rc;
+}
+
+static void _tier_wrote(zchg_store_t *store, uint32_t s, const uint8_t *p, size_t n) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    if (!t) return;
+    _ep_wbegin(store);                              /* a reader's fault-in reads the marks and lengths */
+    if (t->snap_on && t->dig) _dig_feed(t, s, p, n);
+    t->slen[s] += n; t->dirty = 1;
+    _ep_wend(store);
+}
+
+/* a record's body is about to be replaced (_index_apply): let the old one go */
+static void _tier_drop_body(zchg_store_t *store, zchg_store_record_t *r) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    if (r->tier == ZCHG_TIER_COLD) { if (!r->deleted) _cold_count(store, r, -1); }
+    else if (t && t->hot_bytes >= r->payload_len) t->hot_bytes -= r->payload_len;
+    _retire(store, r->payload);
+    _retire(store, r->_cols);
+    __atomic_store_n(&r->payload, NULL, __ATOMIC_RELAXED);
+    r->_cols = NULL;
+}
+
+/* fetch the frame at frame_off and decode its body (no bookkeeping) */
+static int _frame_body(zchg_store_t *store, zchg_store_record_t *r, const uint8_t *have,
+                       char **json, size_t *jl) {
+    uint8_t stack[1024], *buf = (uint8_t *)have;
+    if (!buf) {
+        buf = r->frame_len <= sizeof stack ? stack : (uint8_t *)malloc(r->frame_len);
+        if (!buf) return -1;
+        if (_read_checked(store, r->strand_id, r->frame_off, buf, r->frame_len) != 0) {
+            if (buf != stack) free(buf);
+            return -1;
+        }
+    }
+    int rc = -1;
+    size_t off = 0; _fr_t f;
+    if (_next_frame(buf, r->frame_len, &off, &f) && off == r->frame_len &&
+        _ADDR_JOIN(f.addr_lo, f.addr_hi) == r->phi_addr && f.type == ZCHG_FRAME_STORE) {
+        char type[ZCHG_STORE_TYPE_MAX + 1], ref[ZCHG_STORE_REF_LEN], *key = NULL;
+        int tomb = 0;
+        if (_decode_payload(f.payload, f.payload_len, type, ref, &key, &tomb, json, jl) == 0) {
+            free(key);
+            rc = 0;
+        }
+    }
+    if (buf != have && buf != stack) free(buf);
+    return rc;
+}
+
+/* S- -> S+: one record (have = its frame bytes when the caller read them) */
+static int _fault_in(zchg_store_t *store, zchg_store_record_t *r, const uint8_t *have) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    char *json = NULL; size_t jl = 0;
+    if (_frame_body(store, r, have, &json, &jl) != 0) return -1;
+    __atomic_store_n(&r->payload_len, jl, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->payload, json, __ATOMIC_RELAXED);
+    r->echo_w = 0.3f + 0.7f * r->echo_w;                   /* promotion: the store's EMA */
+    __atomic_store_n(&r->tier, (uint8_t)ZCHG_TIER_HOT, __ATOMIC_RELAXED);
+    if (!r->deleted) _cold_count(store, r, -1);
+    t->hot_bytes += jl;
+    t->faults++;
+    return 0;
+}
+
+int zchg_store_touch_slow(zchg_store_t *store, zchg_store_record_t *r) {
+    if (!store || !r) return -1;
+    if (__atomic_load_n(&r->tier, __ATOMIC_RELAXED) == ZCHG_TIER_HOT) return 0;
+    _ep_wbegin(store);
+    int rc = __atomic_load_n(&r->tier, __ATOMIC_RELAXED) == ZCHG_TIER_HOT ? 0 : _fault_in(store, r, NULL);
+    _ep_wend(store);
+    return rc;
+}
+
+/* S+ -> S-: drop the body (the frame is on disk) */
+static void _evict(zchg_store_t *store, zchg_store_record_t *r) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    if (r->tier != ZCHG_TIER_HOT || r->deleted || r->frame_len == 0) return;
+    if (r->frame_off + r->frame_len > t->slen[r->strand_id]) return;   /* still in the write buffer */
+    t->hot_bytes -= r->payload_len <= t->hot_bytes ? r->payload_len : t->hot_bytes;
+    _retire(store, r->payload);
+    _retire(store, r->_cols);
+    __atomic_store_n(&r->payload, NULL, __ATOMIC_RELAXED);
+    r->_cols = NULL;
+    __atomic_store_n(&r->tier, (uint8_t)ZCHG_TIER_COLD, __ATOMIC_RELAXED);
+    _cold_count(store, r, +1);
+    t->evictions++;
+}
+
+static size_t _rec_total(zchg_store_t *store) {
+    size_t n = 0;
+    for (_rec_slab_t *sl = (_rec_slab_t *)store->_slabs; sl; sl = sl->next) n += sl->used;
+    return n;
+}
+
+/* ECHO: contract S+ until it is back under 7/8 of the budget */
+static void _echo(zchg_store_t *store) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    if (!t || !t->budget) return;
+    _ep_wbegin(store);
+    size_t target = t->budget - t->budget / 8, total = _rec_total(store);
+    if (t->hot_bytes <= t->budget || !total) { _ep_wend(store); return; }
+    for (size_t step = 0; step < total * 24 && t->hot_bytes > target; step++) {
+        if (!t->hand || t->hand_pos >= t->hand->used) {
+            t->hand = t->hand ? t->hand->next : NULL;
+            if (!t->hand) t->hand = (_rec_slab_t *)store->_slabs;
+            t->hand_pos = 0;
+            continue;
+        }
+        zchg_store_record_t *r = &t->hand->r[t->hand_pos++];
+        t->steps++;
+        if (r->tier != ZCHG_TIER_HOT || r->deleted) continue;
+        r->echo_w *= (float)_INV_PHI;
+        if (r->echo_w < t->floor) _evict(store, r);
+    }
+    _ep_wend(store);
+}
+
+/* the end of a statement: ECHO if S+ is over budget; free what readers let go */
+static void _stmt_end(zchg_store_t *store) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    if (t && t->hold == 0 && t->budget) _echo(store);
+    _ep_turn(store);
+}
+
+void zchg_store_tier_enter(zchg_store_t *store) {
+    if (store && store->_tier) ((_tier_t *)store->_tier)->hold++;
+}
+void zchg_store_tier_leave(zchg_store_t *store) {
+    _tier_t *t = store ? (_tier_t *)store->_tier : NULL;
+    if (!t) return;
+    if (t->hold > 0) t->hold--;
+    if (t->hold == 0) _stmt_end(store);
+}
+void zchg_store_echo(zchg_store_t *store) {
+    _tier_t *t = store ? (_tier_t *)store->_tier : NULL;
+    if (t && t->hold == 0) _echo(store);
+}
+
+void zchg_store_set_hot_budget(zchg_store_t *store, size_t bytes) {
+    _tier_t *t = store ? (_tier_t *)store->_tier : NULL;
+    if (!t) return;
+    t->budget = bytes;
+    if (t->hold == 0) _echo(store);
+}
+
+void zchg_store_tier_stats(zchg_store_t *store, zchg_tier_stats_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    _tier_t *t = store ? (_tier_t *)store->_tier : NULL;
+    if (!t) return;
+    _ep_wbegin(store);
+    out->hot_bytes = t->hot_bytes; out->hot_budget = t->budget;
+    out->faults = t->faults; out->evictions = t->evictions; out->echo_steps = t->steps;
+    out->cold_records = t->cold; out->fast_open = t->fast; out->snap_stmt = t->snap_stmt;
+    _epoch_t *e = (_epoch_t *)store->_epoch;
+    out->epoch_flips = e ? e->flips : 0;
+    _ep_wend(store);
+}
+
+zchg_store_record_t *zchg_store_find_addr(zchg_store_t *store, uint64_t phi_addr) {
+    return store ? _index_find(store->index, store->index_cap, phi_addr) : NULL;
+}
+
+/* every cold row of one type back into S+, reading the strands in order */
+typedef struct { uint32_t s; uint64_t off; zchg_store_record_t *r; } _pf_t;
+static int _pf_cmp(const void *a, const void *b) {
+    const _pf_t *x = (const _pf_t *)a, *y = (const _pf_t *)b;
+    if (x->s != y->s) return x->s < y->s ? -1 : 1;
+    return x->off < y->off ? -1 : x->off > y->off;
+}
+static void _prefetch(zchg_store_t *store, _type_list_t *tl) {
+    size_t m = 0;
+    _ep_wbegin(store);
+    _pf_t *v = tl->ncold ? (_pf_t *)malloc(sizeof(_pf_t) * tl->ncold) : NULL;
+    if (!v) { _ep_wend(store); return; }
+    for (size_t i = 0; i < tl->n && m < tl->ncold; i++) {
+        zchg_store_record_t *r = tl->recs[i];
+        if (r->tier == ZCHG_TIER_COLD && !r->deleted) { v[m].s = r->strand_id; v[m].off = r->frame_off; v[m].r = r; m++; }
+    }
+    qsort(v, m, sizeof *v, _pf_cmp);
+    const size_t WIN = (size_t)1 << 20;
+    _tier_t *t = (_tier_t *)store->_tier;
+    uint8_t *buf = (uint8_t *)malloc(WIN + 2 * _BLK);
+    if (!buf) { free(v); _ep_wend(store); return; }
+    size_t i = 0;
+    while (i < m) {
+        uint32_t s = v[i].s;
+        uint64_t from = v[i].off;
+        size_t j = i, span = 0;
+        while (j < m && v[j].s == s && v[j].off + v[j].r->frame_len - from <= WIN) { span = (size_t)(v[j].off + v[j].r->frame_len - from); j++; }
+        if (j == i) { _fault_in(store, v[i].r, NULL); i++; continue; }   /* one frame larger than the window */
+        if (span > WIN) span = WIN;
+        /* whole blocks around the frames, each checked against its mark once */
+        _sdig_t *g = &t->dig[s];
+        uint64_t a0 = from - from % _BLK, a1 = from + span;
+        a1 = a1 + (_BLK - a1 % _BLK) % _BLK;
+        if (a1 > t->slen[s]) a1 = t->slen[s];
+        size_t got = _pread_full(store->strand_fd[s], buf, (size_t)(a1 - a0), a0);
+        int okw = got == (size_t)(a1 - a0);
+        for (uint64_t bk = a0 / _BLK; okw && bk * _BLK < a1 && bk < g->n; bk++) {
+            if (g->ok[bk]) continue;
+            if (_blk_mark(&t->dk, s, bk, buf + (size_t)(bk * _BLK - a0), _BLK) != g->dg[bk]) { _dig_fail(store, s, bk); okw = 0; break; }
+            g->ok[bk] = 1;
+        }
+        for (; i < j; i++) {
+            zchg_store_record_t *r = v[i].r;
+            size_t at = (size_t)(r->frame_off - a0);
+            if (r->tier == ZCHG_TIER_COLD && okw) _fault_in(store, r, buf + at);
+        }
+    }
+    _ep_wend(store);
+    free(buf); free(v);
+}
+
+/* ---- snapshot blobs (named data a layer above keeps in snap.hdgl) -------- */
+const void *zchg_store_snap_blob(zchg_store_t *store, const char *name, size_t *len) {
+    _tier_t *t = store ? (_tier_t *)store->_tier : NULL;
+    if (len) *len = 0;
+    if (!t || !name) return NULL;
+    for (size_t i = 0; i < t->nin; i++)
+        if (!strcmp(t->in[i].name, name)) { if (len) *len = t->in[i].len; return t->in[i].data; }
+    return NULL;
+}
+
+int zchg_store_snap_put(zchg_store_t *store, const char *name, const void *data, size_t len) {
+    _tier_t *t = store ? (_tier_t *)store->_tier : NULL;
+    if (!t || !name || strlen(name) >= 64) return -1;
+    size_t have = 0;
+    const void *old = zchg_store_snap_blob(store, name, &have);
+    for (size_t i = 0; i < t->nout; i++)
+        if (!strcmp(t->out[i].name, name)) { free(t->out[i].data); t->out[i] = t->out[--t->nout]; break; }
+    if (!data) {                                    /* drop: not carried into the next checkpoint */
+        for (size_t i = 0; i < t->nin; i++)
+            if (!strcmp(t->in[i].name, name)) { free(t->in[i].data); t->in[i] = t->in[--t->nin]; t->dirty = 1; break; }
+        return 0;
+    }
+    _blob_t *n = (_blob_t *)realloc(t->out, sizeof(_blob_t) * (t->nout + 1));
+    if (!n) return -1;
+    t->out = n;
+    _blob_t *b = &t->out[t->nout];
+    memset(b, 0, sizeof *b);
+    strcpy(b->name, name);
+    b->data = (uint8_t *)malloc(len ? len : 1);
+    if (!b->data) return -1;
+    if (len) memcpy(b->data, data, len);
+    b->len = len;
+    t->nout++;
+    if (!old || have != len || memcmp(old, data, len)) t->dirty = 1;
+    return 0;
+}
+
+static void _blobs_free(_blob_t *b, size_t n) { for (size_t i = 0; i < n; i++) free(b[i].data); free(b); }
+
+/* ============================================================================
+ * v0.6  TRACE_COMMIT checkpoint: snap.hdgl
+ * ============================================================================
+ * Written at close (and by zchg_store_checkpoint): the whole index (every
+ * record's key, type, address, frame offset, authority, time, deleted flag,
+ * its slot), the type lists with their versions, the strand signals, and the
+ * named blobs of the layer above (the SQL column snapshots).
+ *
+ *   0  "HDGLSNAP"   8  u32 version (1)   12 u32 strands
+ *   16 u64 statement number   24 sign[20] of that statement
+ *   44 u64 where its record starts in signs.hdgl   52 u64 signs.hdgl length
+ *   60 u64 body length   68 whole[8]   76 u64 strand length x strands, body
+ *
+ * "whole" is the phi-mix of every other byte, under the store's secret,
+ * sealed with the statement number and its sign: the snapshot belongs to
+ * one statement of one store. On open, a snapshot is used only if it is
+ * whole, signs.hdgl still holds that statement with that sign at that
+ * place, and every strand is at least as long as it was. Then only the
+ * statements after it are checked and only their frames are read; records
+ * start in S- and come to S+ when read. Anything else: the full open.
+ * Older versions never open snap.hdgl, and v0.6 reads stores without one.
+ * ------------------------------------------------------------------------- */
+#define _SN_MAGIC "HDGLSNAP"
+#define _SN_VER   1
+#define _SN_HDR   76
+
+typedef struct { uint8_t *p; size_t n, cap; int oom; } _sb_t;
+static void _sb_need(_sb_t *b, size_t k) {
+    if (b->oom || b->n + k <= b->cap) return;
+    size_t nc = b->cap ? b->cap : 4096;
+    while (nc < b->n + k) nc *= 2;
+    uint8_t *q = (uint8_t *)realloc(b->p, nc);
+    if (!q) { b->oom = 1; return; }
+    b->p = q; b->cap = nc;
+}
+static void _sb_bytes(_sb_t *b, const void *s, size_t k) { _sb_need(b, k); if (!b->oom) { memcpy(b->p + b->n, s, k); b->n += k; } }
+static void _sb_u8(_sb_t *b, uint8_t v) { _sb_bytes(b, &v, 1); }
+static void _sb_u16(_sb_t *b, uint16_t v) { uint8_t x[2] = { (uint8_t)v, (uint8_t)(v >> 8) }; _sb_bytes(b, x, 2); }
+static void _sb_u32(_sb_t *b, uint32_t v) { uint8_t x[4]; _put32(x, v); _sb_bytes(b, x, 4); }
+static void _sb_u64(_sb_t *b, uint64_t v) { uint8_t x[8]; _put64(x, v); _sb_bytes(b, x, 8); }
+static void _sb_f64(_sb_t *b, double d) { uint64_t v; memcpy(&v, &d, 8); _sb_u64(b, v); }
+
+typedef struct { const uint8_t *p, *e; int bad; } _rd_t;
+static const uint8_t *_rd_take(_rd_t *r, size_t k) { if (r->bad || (size_t)(r->e - r->p) < k) { r->bad = 1; return NULL; } const uint8_t *q = r->p; r->p += k; return q; }
+static uint8_t  _rd_u8(_rd_t *r)  { const uint8_t *q = _rd_take(r, 1); return q ? q[0] : 0; }
+static uint16_t _rd_u16(_rd_t *r) { const uint8_t *q = _rd_take(r, 2); return q ? (uint16_t)(q[0] | q[1] << 8) : 0; }
+static uint32_t _rd_u32(_rd_t *r) { const uint8_t *q = _rd_take(r, 4); return q ? _get32(q) : 0; }
+static uint64_t _rd_u64(_rd_t *r) { const uint8_t *q = _rd_take(r, 8); return q ? _get64(q) : 0; }
+static double   _rd_f64(_rd_t *r) { uint64_t v = _rd_u64(r); double d; memcpy(&d, &v, 8); return d; }
+
+/* the snapshot's own mark: every byte but the mark, keyed, bound to one statement */
+static void _snap_whole(const hdgl_phimix_key_t *K, uint64_t stmt, const uint8_t prev[_SG_SIGN],
+                        const uint8_t *a, size_t an, const uint8_t *b, size_t bn, uint8_t out[8]) {
+    hdgl_phimix_chain_t c;
+    hdgl_phimix_seal_t S;
+    uint64_t d[2];
+    uint8_t o[_SG_SIGN];
+    hdgl_phimix_chain_init(&c, K, 0x534E4150u);            /* "SNAP": a lane of its own */
+    hdgl_phimix_chain_feed(&c, K, a, an);
+    hdgl_phimix_chain_feed(&c, K, b, bn);
+    hdgl_phimix_chain_final(&c, K, (uint64_t)(an + bn), d);
+    hdgl_phimix_seal_begin(&S, K, stmt);
+    S.s0 ^= _get64(prev); S.s1 ^= _get64(prev + 8); S.s3 ^= (uint64_t)_get32(prev + 16);
+    hdgl_phimix_seal_rounds(&S, K, 4);
+    hdgl_phimix_seal_strand(&S, K, d, (uint64_t)(an + bn));
+    hdgl_phimix_seal_end(&S, K, o);
+    memcpy(out, o, 8);
+}
+
+static const hdgl_phimix_key_t *_snap_key(zchg_store_t *store, hdgl_phimix_key_t *tmp) {
+    _seal_t *se = (_seal_t *)store->_seal;
+    if (se && se->on) return &se->key;
+    hdgl_phimix_key(tmp, "", 0);
+    return tmp;
+}
+
+static int _write_file_atomic(const char *dir, const char *name, const uint8_t *a, size_t an,
+                              const uint8_t *b, size_t bn) {
+    char tmp[700], fin[700];
+    snprintf(tmp, sizeof tmp, "%s/%s.tmp", dir, name);
+    snprintf(fin, sizeof fin, "%s/%s", dir, name);
+    int fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC | HDGL_O_BINARY, 0644);
+    if (fd < 0) return -1;
+    int ok = pwrite(fd, a, an, 0) == (ssize_t)an && (bn == 0 || pwrite(fd, b, bn, (off_t)an) == (ssize_t)bn);
+    if (ok && fsync(fd) != 0) ok = 0;
+    close(fd);
+    if (!ok || hdgl_replace_file(tmp, fin) != 0) { remove(tmp); return -1; }
+    return 0;
+}
+
+int zchg_store_checkpoint(zchg_store_t *store) {
+    if (!store || !store->_tier) return -1;
+    _tier_t *t = (_tier_t *)store->_tier;
+    _seal_t *se = (_seal_t *)store->_seal;
+    if (_flush_all(store) != 0) return -1;
+    if (se && (se->bad || se->stmt == 0)) return 0;        /* nothing signed to bind to */
+    uint32_t n = store->strand_count;
+    _sb_t b = { 0 };
+    _sb_u32(&b, store->index_cap);
+    _sb_u32(&b, store->index_used);
+    _sb_u32(&b, store->_ntypes);
+    _type_list_t *tl = (_type_list_t *)store->_types;
+    /* types: name, version, row count */
+    for (uint32_t ti = 0; ti < store->_ntypes; ti++) {
+        _type_list_t *ty = &tl[ti];
+        size_t l = strnlen(ty->type, ZCHG_STORE_TYPE_MAX);
+        _sb_u8(&b, (uint8_t)l); _sb_bytes(&b, ty->type, l);
+        _sb_u64(&b, ty->ver);
+        _sb_u64(&b, (uint64_t)ty->n);
+    }
+    /* records in slot order (one pass over the index) */
+    uint32_t last_t = 0;
+    for (uint32_t sl = 0; sl < store->index_cap; sl++) {
+        zchg_store_record_t *r = store->index[sl];
+        if (!r) continue;
+        if (last_t >= store->_ntypes || strncmp(tl[last_t].type, r->record_type, ZCHG_STORE_TYPE_MAX))
+            for (last_t = 0; last_t < store->_ntypes && strncmp(tl[last_t].type, r->record_type, ZCHG_STORE_TYPE_MAX); last_t++) ;
+        if (last_t >= store->_ntypes) { b.oom = 1; break; }
+        _sb_u32(&b, sl); _sb_u16(&b, (uint16_t)last_t);
+        _sb_u64(&b, r->phi_addr); _sb_u32(&b, r->strand_id);
+        _sb_u64(&b, r->frame_off); _sb_u32(&b, r->frame_len);
+        _sb_f64(&b, r->authority_w); _sb_u64(&b, r->last_ts); _sb_u8(&b, r->deleted);
+        size_t rl = strnlen(r->lattice_ref, 16);
+        _sb_u8(&b, (uint8_t)rl); _sb_bytes(&b, r->lattice_ref, rl);
+        if (r->key) { size_t kl = strlen(r->key); _sb_u16(&b, (uint16_t)kl); _sb_bytes(&b, r->key, kl); }
+        else _sb_u16(&b, 0xFFFF);
+    }
+    /* each type's rows in list order, as slots (records are found from their slot, no search) */
+    if (store->_ntypes > 0xFFFF) b.oom = 1;
+    for (uint32_t ti = 0; ti < store->_ntypes; ti++) {
+        _type_list_t *ty = &tl[ti];
+        for (size_t i = 0; i < ty->n; i++) {
+            zchg_store_record_t *r = ty->recs[i];
+            uint32_t s = _slot(r->phi_addr, store->index_cap);
+            while (store->index[s] != r) s = (s + 1) & (store->index_cap - 1);
+            _sb_u32(&b, s);
+        }
+    }
+    for (uint32_t s = 0; s < n; s++) {
+        _sb_f64(&b, store->strands[s].authority_w);
+        _sb_u64(&b, store->strands[s].record_count);
+        _sb_u64(&b, store->strands[s].frame_count);
+    }
+    for (uint32_t s = 0; s < n; s++) {             /* block marks */
+        _sdig_t *g = &t->dig[s];
+        _sb_u64(&b, (uint64_t)g->n);
+        for (size_t i = 0; i < g->n; i++) _sb_u64(&b, g->dg[i]);
+        _sb_u32(&b, (uint32_t)g->plen);
+        _sb_u64(&b, _blk_mark(&t->dk, s, g->n, g->part, g->plen));
+    }
+    /* blobs: the new ones, and the ones this open loaded that nothing replaced */
+    uint32_t nkeep = 0;
+    for (size_t i = 0; i < t->nin; i++) {
+        int over = 0;
+        for (size_t j = 0; j < t->nout && !over; j++) over = !strcmp(t->out[j].name, t->in[i].name);
+        nkeep += !over;
+    }
+    _sb_u32(&b, (uint32_t)t->nout + nkeep);
+    for (size_t i = 0; i < t->nout; i++) {
+        size_t nl = strlen(t->out[i].name);
+        _sb_u8(&b, (uint8_t)nl); _sb_bytes(&b, t->out[i].name, nl);
+        _sb_u64(&b, t->out[i].len); _sb_bytes(&b, t->out[i].data, t->out[i].len);
+    }
+    for (size_t i = 0; i < t->nin; i++) {
+        int over = 0;
+        for (size_t j = 0; j < t->nout && !over; j++) over = !strcmp(t->out[j].name, t->in[i].name);
+        if (over) continue;
+        size_t nl = strlen(t->in[i].name);
+        _sb_u8(&b, (uint8_t)nl); _sb_bytes(&b, t->in[i].name, nl);
+        _sb_u64(&b, t->in[i].len); _sb_bytes(&b, t->in[i].data, t->in[i].len);
+    }
+    if (b.oom) { free(b.p); return -1; }
+    size_t hn = _SN_HDR + 8 * (size_t)n;
+    uint8_t *h = (uint8_t *)calloc(1, hn);
+    if (!h) { free(b.p); return -1; }
+    memcpy(h, _SN_MAGIC, 8); _put32(h + 8, _SN_VER); _put32(h + 12, n);
+    _put64(h + 16, se ? se->stmt : 0);
+    if (se) memcpy(h + 24, se->prev, _SG_SIGN);
+    _put64(h + 44, se ? se->last_off : 0);
+    _put64(h + 52, se ? se->flen : 0);
+    _put64(h + 60, (uint64_t)b.n);
+    for (uint32_t s = 0; s < n; s++) _put64(h + _SN_HDR + 8 * (size_t)s, t->slen[s]);
+    hdgl_phimix_key_t tmpk;
+    const hdgl_phimix_key_t *K = _snap_key(store, &tmpk);
+    /* the mark covers the header (but the mark), the strand lengths and the body */
+    uint8_t *cover = (uint8_t *)malloc(hn - 8);
+    if (!cover) { free(h); free(b.p); return -1; }
+    memcpy(cover, h, 68); memcpy(cover + 68, h + _SN_HDR, hn - _SN_HDR);
+    _snap_whole(K, se ? se->stmt : 0, h + 24, cover, hn - 8, b.p ? b.p : (const uint8_t *)"", b.n, h + 68);
+    free(cover);
+    int rc = _write_file_atomic(store->store_dir, "snap.hdgl", h, hn, b.p, b.n);
+    free(h); free(b.p);
+    if (rc == 0) { t->dirty = 0; t->snap_stmt = se ? se->stmt : 0; }
+    return rc;
+}
+
+/* undo a half-loaded snapshot: back to an empty index */
+static void _mem_reset(zchg_store_t *store) {
+    for (_rec_slab_t *sl = (_rec_slab_t *)store->_slabs; sl; sl = sl->next)
+        for (size_t i = 0; i < sl->used; i++) { free(sl->r[i].payload); free(sl->r[i].key); free(sl->r[i]._cols); }
+    _rec_slabs_free(store);
+    if (store->_types) {
+        _type_list_t *tl = (_type_list_t *)store->_types;
+        for (uint32_t i = 0; i < store->_ntypes; i++) { free(tl[i].recs); free(tl[i].log); }
+        free(store->_types);
+    }
+    store->_types = NULL; store->_ntypes = store->_types_cap = 0;
+    memset(store->index, 0, sizeof(*store->index) * store->index_cap);
+    store->index_used = 0;
+    for (uint32_t s = 0; s < store->strand_count; s++) {
+        store->strands[s].authority_w = 0; store->strands[s].record_count = 0; store->strands[s].frame_count = 0;
+    }
+    _tier_t *t = (_tier_t *)store->_tier;
+    t->hot_bytes = 0; t->cold = 0; t->hand = NULL; t->hand_pos = 0;
+    _blobs_free(t->in, t->nin); t->in = NULL; t->nin = 0;
+}
+
+static uint8_t *_pread_range(int fd, uint64_t from, uint64_t to, size_t *got_out) {
+    size_t want = (size_t)(to - from), got = 0;
+    uint8_t *b = (uint8_t *)malloc(want ? want : 1);
+    if (!b) return NULL;
+    while (got < want) {
+        ssize_t k = pread(fd, b + got, want - got, (off_t)(from + got));
+        if (k <= 0) break;
+        got += (size_t)k;
+    }
+    *got_out = got;
+    return b;
+}
+
+static int _signs_walk(zchg_store_t *store, const uint8_t *f, size_t fl, size_t off, uint64_t fbase,
+                       uint8_t **buf, const uint64_t *base, size_t *len, size_t *end);
+static void _load_strand(zchg_store_t *store, uint32_t strand_id, const uint8_t *buf, size_t len, uint64_t base);
+
+/* 1: opened from snap.hdgl; 0: not used (the full open runs) */
+static int _snap_try(zchg_store_t *store) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    _seal_t *se = (_seal_t *)store->_seal;
+    uint32_t n = store->strand_count;
+    char path[700];
+    snprintf(path, sizeof path, "%s/snap.hdgl", store->store_dir);
+    int fd = open(path, O_RDONLY | HDGL_O_BINARY);
+    if (fd < 0) return 0;
+    size_t sl = 0;
+    uint8_t *sn = _read_all(fd, &sl);
+    close(fd);
+    if (!sn) return 0;
+    int used = 0;
+    uint8_t **buf = (uint8_t **)calloc(n, sizeof *buf);
+    size_t *len = (size_t *)calloc(n, sizeof *len);
+    uint64_t *size = (uint64_t *)calloc(n, sizeof *size);
+    uint8_t *sg = NULL;
+    if (!buf || !len || !size) goto out;
+    size_t hn = _SN_HDR + 8 * (size_t)n;
+    if (sl < hn || memcmp(sn, _SN_MAGIC, 8) || _get32(sn + 8) != _SN_VER || _get32(sn + 12) != n) goto out;
+    uint64_t stmt = _get64(sn + 16), rec_off = _get64(sn + 44), sg_len = _get64(sn + 52), body_len = _get64(sn + 60);
+    if (body_len != sl - hn) goto out;
+    {   /* the mark */
+        hdgl_phimix_key_t tmpk;
+        const hdgl_phimix_key_t *K = _snap_key(store, &tmpk);
+        uint8_t *cover = (uint8_t *)malloc(hn - 8), w[8], dd = 0;
+        if (!cover) goto out;
+        memcpy(cover, sn, 68); memcpy(cover + 68, sn + _SN_HDR, hn - _SN_HDR);
+        _snap_whole(K, stmt, sn + 24, cover, hn - 8, sn + hn, (size_t)body_len, w);
+        free(cover);
+        for (int i = 0; i < 8; i++) dd |= w[i] ^ sn[68 + i];
+        if (dd) goto out;
+    }
+    for (uint32_t s = 0; s < n; s++) {
+        struct stat st;
+        uint64_t want = _get64(sn + _SN_HDR + 8 * (size_t)s);
+        if (fstat(store->strand_fd[s], &st) != 0 || (uint64_t)st.st_size < want) goto out;
+        size[s] = (uint64_t)st.st_size;
+        t->slen[s] = want;
+    }
+    size_t sg_size = 0;
+    if (se && se->on) {
+        /* the statement it was taken at: still there, at its place, with its sign */
+        struct stat st;
+        if (stmt == 0 || fstat(se->fd, &st) != 0 || (uint64_t)st.st_size < sg_len || rec_off < _SG_HDR || rec_off + 12 > sg_len) goto out;
+        uint8_t hd[_SG_HDR];
+        if (pread(se->fd, hd, _SG_HDR, 0) != _SG_HDR || memcmp(hd, _SG_MAGIC, 8) || _get32(hd + 8) != _SG_VER || _get32(hd + 12) != n) goto out;
+        size_t rl = 0;
+        uint8_t *rec = _pread_range(se->fd, rec_off, sg_len, &rl);
+        if (!rec) goto out;
+        int ok = rl == sg_len - rec_off && rl >= 12;
+        uint32_t k = ok ? _get32(rec + 8) : 0;
+        ok = ok && k >= 1 && k <= n && _sg_rec_size(k) == rl && _get64(rec) == stmt;
+        if (ok) {
+            uint8_t w[8], dd = 0;
+            _sg_whole(&se->open, rec, rl, w);
+            for (int i = 0; i < 8; i++) dd |= w[i] ^ rec[rl - 8 + i];
+            for (int i = 0; i < _SG_SIGN; i++) dd |= sn[24 + i] ^ rec[rl - 8 - _SG_SIGN + i];
+            for (uint32_t i = 0; i < k && !dd; i++) {
+                const uint8_t *e = rec + 12 + 20 * (size_t)i;
+                uint32_t s = _get32(e);
+                if (s >= n || _get64(e + 4) + _get64(e + 12) != t->slen[s]) dd = 1;
+            }
+            ok = !dd;
+        }
+        free(rec);
+        if (!ok) goto out;
+        sg = _pread_range(se->fd, sg_len, (uint64_t)st.st_size, &sg_size);
+        if (!sg) goto out;
+    } else if (stmt != 0) goto out;
+
+    /* the body: index, types, strand signals, blobs */
+    {
+        _rd_t rd = { sn + hn, sn + sl, 0 };
+        uint32_t cap = _rd_u32(&rd), used_slots = _rd_u32(&rd), nt = _rd_u32(&rd);
+        if (rd.bad || cap == 0 || (cap & (cap - 1)) || cap > ZCHG_STORE_INDEX_CAP_MAX || used_slots > cap) goto out;
+        if (cap != store->index_cap) {
+            zchg_store_record_t **ni = (zchg_store_record_t **)calloc(cap, sizeof *ni);
+            if (!ni) goto out;
+            free(store->index); store->index = ni; store->index_cap = cap;
+        }
+        uint64_t seen = 0, listed = 0;
+        if (nt > 0xFFFF) goto out;
+        _type_list_t **tys = (_type_list_t **)calloc(nt ? nt : 1, sizeof *tys);
+        if (!tys) goto out;
+        for (uint32_t ti = 0; ti < nt && !rd.bad; ti++) {
+            uint8_t tlen = _rd_u8(&rd);
+            const uint8_t *tn = _rd_take(&rd, tlen);
+            uint64_t ver = _rd_u64(&rd), cnt = _rd_u64(&rd);
+            if (rd.bad || tlen > ZCHG_STORE_TYPE_MAX || cnt > used_slots) { rd.bad = 1; break; }
+            char tname[ZCHG_STORE_TYPE_MAX + 1] = { 0 };
+            memcpy(tname, tn, tlen);
+            _type_list_t *ty = _type_list(store, tname, 1);
+            if (!ty || ty->n || ty->recs) { rd.bad = 1; break; }    /* a name twice */
+            tys[ti] = ty;
+            ty->ver = ver; ty->log_from = ver; ty->nlog = 0;
+            ty->recs = (zchg_store_record_t **)malloc(sizeof(*ty->recs) * (size_t)(cnt ? cnt : 1));
+            if (!ty->recs) { rd.bad = 1; break; }
+            ty->cap = (size_t)(cnt ? cnt : 1);
+            ty->n = (size_t)cnt;                                     /* filled from the slots below */
+            listed += cnt;
+        }
+        /* _type_list may have moved the array while it grew: take the pointers again */
+        for (uint32_t ti = 0; ti < nt && !rd.bad; ti++) tys[ti] = &((_type_list_t *)store->_types)[ti];
+        for (uint64_t i = 0; i < used_slots && !rd.bad; i++) {
+            uint32_t slot = _rd_u32(&rd);
+            uint16_t ti = _rd_u16(&rd);
+            uint64_t phi = _rd_u64(&rd);
+            uint32_t strand = _rd_u32(&rd);
+            uint64_t foff = _rd_u64(&rd);
+            uint32_t flen = _rd_u32(&rd);
+            double aw = _rd_f64(&rd);
+            uint64_t ts = _rd_u64(&rd);
+            uint8_t del = _rd_u8(&rd), rl = _rd_u8(&rd);
+            const uint8_t *ref = _rd_take(&rd, rl);
+            uint16_t kl = _rd_u16(&rd);
+            const uint8_t *key = kl == 0xFFFF ? NULL : _rd_take(&rd, kl);
+            if (rd.bad || slot >= cap || ti >= nt || strand >= n || rl > 16 || store->index[slot] ||
+                foff + flen > t->slen[strand] || _strand_of(phi, n) != strand) { rd.bad = 1; break; }
+            zchg_store_record_t *r = _rec_alloc(store);
+            if (!r) { rd.bad = 1; break; }
+            r->phi_addr = phi; r->strand_id = strand;
+            memcpy(r->record_type, tys[ti]->type, sizeof r->record_type);
+            memcpy(r->lattice_ref, ref, rl);
+            r->authority_w = aw; r->last_ts = ts; r->deleted = del ? 1 : 0;
+            r->frame_off = foff; r->frame_len = flen;
+            r->tier = ZCHG_TIER_COLD; r->echo_w = (float)aw;
+            r->payload = NULL; r->payload_len = 0;
+            if (key) {
+                r->key = (char *)malloc((size_t)kl + 1);
+                if (!r->key) { rd.bad = 1; break; }
+                memcpy(r->key, key, kl); r->key[kl] = 0;
+            }
+            store->index[slot] = r;
+            if (!r->deleted) { tys[ti]->ncold++; t->cold++; }
+            seen++;
+        }
+        for (uint32_t ti = 0; ti < nt && !rd.bad; ti++) {
+            _type_list_t *ty = tys[ti];
+            for (size_t i = 0; i < ty->n && !rd.bad; i++) {
+                uint32_t slot = _rd_u32(&rd);
+                zchg_store_record_t *r = rd.bad || slot >= cap ? NULL : store->index[slot];
+                if (!r || strncmp(r->record_type, ty->type, ZCHG_STORE_TYPE_MAX)) { rd.bad = 1; break; }
+                ty->recs[i] = r;
+            }
+        }
+        free(tys);
+        if (listed != used_slots) rd.bad = 1;
+        if (rd.bad || seen != used_slots) goto out;
+        store->index_used = used_slots;
+        for (uint32_t s = 0; s < n; s++) {
+            store->strands[s].authority_w = _rd_f64(&rd);
+            store->strands[s].record_count = _rd_u64(&rd);
+            store->strands[s].frame_count = _rd_u64(&rd);
+        }
+        _dig_reset(t, n);
+        for (uint32_t s = 0; s < n && !rd.bad; s++) {   /* block marks; the unfinished block is read and checked now */
+            _sdig_t *g = &t->dig[s];
+            uint64_t nb = _rd_u64(&rd);
+            if (rd.bad || nb > t->slen[s] / _BLK + 1) { rd.bad = 1; break; }
+            for (uint64_t i = 0; i < nb && !rd.bad; i++) if (_dig_push(g, _rd_u64(&rd), 0) != 0) rd.bad = 1;
+            uint32_t pl = _rd_u32(&rd);
+            uint64_t pm = _rd_u64(&rd);
+            if (rd.bad || pl >= _BLK || nb * _BLK + pl != t->slen[s]) { rd.bad = 1; break; }
+            if (pl && _pread_full(store->strand_fd[s], g->part, pl, nb * _BLK) != pl) { rd.bad = 1; break; }
+            g->plen = pl;
+            if (_blk_mark(&t->dk, s, nb, g->part, pl) != pm) { rd.bad = 1; break; }
+        }
+        uint32_t nb = _rd_u32(&rd);
+        for (uint32_t i = 0; i < nb && !rd.bad; i++) {
+            uint8_t nl = _rd_u8(&rd);
+            const uint8_t *nm = _rd_take(&rd, nl);
+            uint64_t bl = _rd_u64(&rd);
+            const uint8_t *bd = _rd_take(&rd, (size_t)bl);
+            if (rd.bad || nl >= 64) { rd.bad = 1; break; }
+            _blob_t *nbp = (_blob_t *)realloc(t->in, sizeof(_blob_t) * (t->nin + 1));
+            if (!nbp) { rd.bad = 1; break; }
+            t->in = nbp;
+            _blob_t *b = &t->in[t->nin];
+            memset(b, 0, sizeof *b);
+            memcpy(b->name, nm, nl);
+            b->data = (uint8_t *)malloc(bl ? (size_t)bl : 1);
+            if (!b->data) { rd.bad = 1; break; }
+            memcpy(b->data, bd, (size_t)bl); b->len = (size_t)bl;
+            t->nin++;
+        }
+        if (rd.bad || rd.p != rd.e) goto out;
+    }
+
+    /* the tail: bytes written after the snapshot */
+    for (uint32_t s = 0; s < n; s++) {
+        buf[s] = _pread_range(store->strand_fd[s], t->slen[s], size[s], &len[s]);
+        if (!buf[s] || len[s] != size[s] - t->slen[s]) goto out;
+    }
+    if (se && se->on) {
+        se->stmt = stmt; memcpy(se->prev, sn + 24, _SG_SIGN); se->last_off = rec_off;
+        for (uint32_t s = 0; s < n; s++) se->vlen[s] = t->slen[s];
+        size_t end = 0;
+        if (!_signs_walk(store, sg, sg_size, 0, sg_len, buf, t->slen, len, &end)) goto out;
+        se->flen = sg_len + end;
+        if ((uint64_t)sg_size + sg_len > se->flen && ftruncate(se->fd, (off_t)se->flen) != 0) goto out;
+        for (uint32_t s = 0; s < n; s++) {
+            size_t keep = (size_t)(se->vlen[s] - t->slen[s]);
+            if (size[s] > se->vlen[s] && ftruncate(store->strand_fd[s], (off_t)se->vlen[s]) != 0) goto out;
+            len[s] = keep;
+        }
+        se->dirty = 0;
+    }
+    int tail = 0;
+    for (uint32_t s = 0; s < n; s++) {
+        if (len[s]) { _load_strand(store, s, buf[s], len[s], t->slen[s]); _dig_feed(t, s, buf[s], len[s]); tail = 1; }
+        t->slen[s] += len[s];
+    }
+    t->fast = 1;
+    t->snap_stmt = stmt;
+    t->dirty = tail;
+    used = 1;
+out:
+    if (!used) {
+        _mem_reset(store);
+        if (se) { se->stmt = 0; memset(se->prev, 0, _SG_SIGN); se->flen = 0; se->last_off = 0; for (uint32_t s = 0; s < n; s++) se->vlen[s] = 0; }
+        for (uint32_t s = 0; s < n; s++) t->slen[s] = 0;
+        _dig_reset(t, n);
+    }
+    if (buf) for (uint32_t s = 0; s < n; s++) free(buf[s]);
+    free(buf); free(len); free(size); free(sg); free(sn);
+    return used;
+}
+
+static int _tier_init(zchg_store_t *store) {
+    _tier_t *t = (_tier_t *)calloc(1, sizeof *t);
+    if (!t) return -1;
+    t->slen = (uint64_t *)calloc(store->strand_count, sizeof(uint64_t));
+    if (!t->slen) { free(t); return -1; }
+    t->floor = _ECHO_FLOOR;
+    t->dig = (_sdig_t *)calloc(store->strand_count, sizeof(_sdig_t));
+    if (!t->dig) { free(t->slen); free(t); return -1; }
+    _seal_t *se = (_seal_t *)store->_seal;
+    if (se && se->on) t->dk = se->key; else hdgl_phimix_key(&t->dk, "", 0);
+    const char *b = getenv("HDGL_HOT_BUDGET");
+    if (b && *b) {
+        char *e = NULL;
+        double v = strtod(b, &e);
+        if (e && (*e == 'k' || *e == 'K')) v *= 1024.0;
+        else if (e && (*e == 'm' || *e == 'M')) v *= 1048576.0;
+        else if (e && (*e == 'g' || *e == 'G')) v *= 1073741824.0;
+        if (v > 0) t->budget = (size_t)v;
+    }
+    const char *sn = getenv("HDGL_SNAP");
+    t->snap_on = !(sn && sn[0] == '0');
+    store->_tier = t;
+    return 0;
+}
+
+static void _tier_free(zchg_store_t *store) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    if (!t) return;
+    free(t->slen);
+    if (t->dig) for (uint32_t s = 0; s < store->strand_count; s++) { free(t->dig[s].dg); free(t->dig[s].ok); }
+    free(t->dig);
+    _blobs_free(t->in, t->nin);
+    _blobs_free(t->out, t->nout);
+    free(t);
+    store->_tier = NULL;
+}
+
+/* ---- reader side of a shared store --------------------------------------- */
+static zchg_store_record_t *_index_find_acq(zchg_store_record_t **index, uint32_t cap, uint64_t phi_addr) {
+    if (!index || cap == 0) return NULL;
+    uint32_t s = _slot(phi_addr, cap);
+    for (uint32_t i = 0; i < cap; i++) {
+        zchg_store_record_t *r = __atomic_load_n(&index[(s + i) & (cap - 1)], __ATOMIC_ACQUIRE);
+        if (!r) return NULL;
+        if (r->phi_addr == phi_addr) return r;
+    }
+    return NULL;
+}
+
+int zchg_store_get_copy(zchg_store_t *store, const char *key, char **json, size_t *len) {
+    if (json) *json = NULL;
+    if (len) *len = 0;
+    if (!store || !key) return -1;
+    uint64_t phi = zchg_compute_phi_tau(key, strlen(key));
+    _epoch_t *e = (_epoch_t *)store->_epoch;
+    if (!e) {                                              /* unshared: the plain path */
+        zchg_store_record_t *r = zchg_store_get(store, key);
+        if (!r) return 0;
+        char *c = (char *)malloc(r->payload_len + 1);
+        if (!c) return -1;
+        memcpy(c, r->payload, r->payload_len); c[r->payload_len] = 0;
+        if (json) *json = c; else free(c);
+        if (len) *len = r->payload_len;
+        return 1;
+    }
+    unsigned p = zchg_store_read_enter(store);
+    int rc = 0;
+    for (;;) {
+        uint64_t s1 = atomic_load_explicit(&e->wseq, memory_order_acquire);
+        if (s1 & 1) { _relax(); continue; }
+        _zidx_t *ix = atomic_load_explicit(&e->cur, memory_order_acquire);
+        zchg_store_record_t *r = _index_find_acq(ix->slot, ix->cap, phi);
+        uint8_t del = r ? __atomic_load_n(&r->deleted, __ATOMIC_RELAXED) : 1;
+        uint8_t tier = r ? __atomic_load_n(&r->tier, __ATOMIC_RELAXED) : 0;
+        char *pp = r ? __atomic_load_n(&r->payload, __ATOMIC_RELAXED) : NULL;
+        size_t pl = r ? __atomic_load_n(&r->payload_len, __ATOMIC_RELAXED) : 0;
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&e->wseq, memory_order_relaxed) != s1) continue;
+        if (!r || del) { rc = 0; break; }
+        if (tier != ZCHG_TIER_HOT || !pp) { zchg_store_touch_slow(store, r); continue; }
+        char *c = (char *)malloc(pl + 1);                  /* pp stays allocated until we leave */
+        if (!c) { rc = -1; break; }
+        memcpy(c, pp, pl); c[pl] = 0;
+        if (json) *json = c; else free(c);
+        if (len) *len = pl;
+        rc = 1;
+        break;
+    }
+    zchg_store_read_exit(store, p);
+    return rc;
+}
+
+/* ---- small hooks the code above calls ------------------------------------ */
+static void _ep_wlock(zchg_store_t *store) {
+    _epoch_t *e = (_epoch_t *)store->_epoch;
+    if (e) _spin_lock(&e->wlock);
+}
+static void _ep_wunlock(zchg_store_t *store) {
+    _epoch_t *e = (_epoch_t *)store->_epoch;
+    if (e) _spin_unlock(&e->wlock);
+}
+static void _tier_add_hot(zchg_store_t *store, size_t n) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    if (t) t->hot_bytes += n;
+}
+static uint64_t _tier_slen(zchg_store_t *store, uint32_t s) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    return t ? t->slen[s] : 0;
+}
+static void _tier_after_boot(zchg_store_t *store, uint8_t **buf, const size_t *len) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    if (!t || !len) return;
+    _seal_t *se = (_seal_t *)store->_seal;
+    for (uint32_t s = 0; s < store->strand_count; s++) t->slen[s] = len[s];
+    _dig_reset(t, store->strand_count);
+    if (t->snap_on && !(se && se->bad))             /* the marks of what was just read and checked */
+        for (uint32_t s = 0; s < store->strand_count; s++) if (buf && buf[s]) _dig_feed(t, s, buf[s], len[s]);
+    t->fast = 0;
+    t->dirty = 1;                                   /* a full open: the next close writes a snapshot */
+}
+static int _boot_fast(zchg_store_t *store) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    if (!t || !t->snap_on) return 0;
+    const char *v = getenv("HDGL_VERIFY_ALL");
+    if (v && *v && *v != '0') return 0;
+    return _snap_try(store);
+}
+static void _close_checkpoint(zchg_store_t *store) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    if (t && t->snap_on && t->dirty && store->_wbuf && store->strand_fd) zchg_store_checkpoint(store);
+}
+void zchg_store_prefetch_type(zchg_store_t *store, const char *record_type) {
+    if (!store || !record_type || !store->_tier) return;
+    _type_list_t *tl = _type_list(store, record_type, 0);
+    if (tl) _prefetch(store, tl);
+}
+
+/* every block of a whole strand read into memory that is not yet checked */
+static int _check_blocks(zchg_store_t *store, uint32_t s, const uint8_t *buf, size_t len) {
+    _tier_t *t = (_tier_t *)store->_tier;
+    if (!t || !t->dig) return 0;
+    _sdig_t *g = &t->dig[s];
+    for (size_t b = 0; b < g->n && (b + 1) * _BLK <= len; b++) {
+        if (g->ok[b]) continue;
+        if (_blk_mark(&t->dk, s, b, buf + b * _BLK, _BLK) != g->dg[b]) { _dig_fail(store, s, b); return -1; }
+        g->ok[b] = 1;
+    }
     return 0;
 }

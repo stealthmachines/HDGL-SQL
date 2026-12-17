@@ -46,6 +46,10 @@ static inline int hdgl_mkdir_(const char *p, int mode) { (void)mode; return _mkd
 # define ftruncate(fd, len)     hdgl_ftruncate_((fd), (long long)(len))
 # define mkdir(p, mode)         hdgl_mkdir_((p), (mode))
 # define fsync(fd)              _commit(fd)
+/* rename over an existing file (MoveFileEx: rename() refuses on Windows) */
+static inline int hdgl_replace_file(const char *from, const char *to) {
+    return MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) ? 0 : -1;
+}
 
 /* clock_gettime without the pthread library: wall clock and a steady clock */
 # include <time.h>
@@ -65,7 +69,9 @@ static inline int hdgl_clock_gettime_(int clk, struct timespec *ts) {
 # define clock_gettime(c, ts)   hdgl_clock_gettime_((c), (ts))
 #else
 # include <unistd.h>
+# include <stdio.h>
 # define HDGL_O_BINARY 0
+static inline int hdgl_replace_file(const char *from, const char *to) { return rename(from, to); }
 #endif
 
 #endif /* HDGL_PORT_H */

@@ -24,7 +24,7 @@ extern "C" {
 
 #define SQLITE_VERSION        "3.46.1"
 #define SQLITE_VERSION_NUMBER 3046001
-#define SQLITE_SOURCE_ID      "HDGL-SQL v0.5 sqlite3 C API"
+#define SQLITE_SOURCE_ID      "HDGL-SQL v0.6 sqlite3 C API"
 
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;

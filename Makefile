@@ -46,7 +46,7 @@ MIGRATE_BIN      = hdgl_from_sqlite
 MIGRATE_BACK_SRC = hdgl_to_sqlite.c
 MIGRATE_BACK_BIN = hdgl_to_sqlite
 
-.PHONY: amalgamation elf elf-arm64 windows wasm sqljs dist all shared test test-sql test-seal asm test-asm test-asm-sql test-asm-prep sqlite3 test-sqlite3-py test-sqlite3-c bench-asm bench-sign metal-extract shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
+.PHONY: amalgamation elf elf-arm64 windows wasm sqljs dist all shared test test-sql test-seal test-tier test-tier-tsan asm test-asm test-asm-sql test-asm-prep sqlite3 test-sqlite3-py test-sqlite3-c bench-asm bench-sign bench-tier metal-extract shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
 
 all: $(OBJDIR) $(LIB_STATIC)
 	@echo "Built: $(LIB_STATIC)"
@@ -175,6 +175,22 @@ test-seal: all tests/test_seal.c
 	$(CC) $(CFLAGS) -I$(INCDIR) -o test_seal tests/test_seal.c $(LIB_STATIC) $(LDFLAGS)
 	@./test_seal && echo "Seal tests PASS" || (echo "Seal tests FAIL"; exit 1)
 	@rm -f test_seal
+
+test-tier: all tests/test_tier.c
+	$(CC) $(CFLAGS) -I$(INCDIR) -o test_tier tests/test_tier.c $(LIB_STATIC) $(LDFLAGS)
+	@./test_tier && echo "Tier tests PASS" || (echo "Tier tests FAIL"; exit 1)
+	@rm -f test_tier
+
+# the same, every source built with ThreadSanitizer (the epochs: one writer, four readers)
+test-tier-tsan: tests/test_tier.c
+	$(CC) -O1 -g -std=c11 -fsanitize=thread -I$(INCDIR) -o test_tier_tsan tests/test_tier.c src/zchg_store.c src/zchg_frame.c src/zchg_lattice.c src/hdgl_phimix.c src/hdgl_sql.c $(LDFLAGS)
+	@TSAN_OPTIONS=halt_on_error=1 ./test_tier_tsan && echo "Tier tests under ThreadSanitizer PASS" || (echo "Tier tests under ThreadSanitizer FAIL"; exit 1)
+	@rm -f test_tier_tsan
+
+bench-tier: all tests/bench_tier.c
+	$(CC) $(CFLAGS) -I$(INCDIR) -o bench_tier tests/bench_tier.c $(LIB_STATIC) $(LDFLAGS)
+	@./bench_tier
+	@rm -f bench_tier
 
 bench-sign: all bench_sign.c
 	$(CC) $(CFLAGS) -I$(INCDIR) -o bench_sign bench_sign.c $(LIB_STATIC) $(LDFLAGS)

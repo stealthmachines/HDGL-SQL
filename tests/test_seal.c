@@ -64,6 +64,7 @@ static void flip(const char *p, off_t at) {
 
 int main(void) {
     setenv("HDGL_QUIET", "1", 1);
+    setenv("HDGL_VERIFY_ALL", "1", 1);   /* v0.6: these checks are about the full open (test_tier covers snap.hdgl) */
     zchg_store_t st; char p[512];
 
     /* 1. write, close, reopen: everything loads, every sign matches */
