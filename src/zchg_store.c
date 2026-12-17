@@ -29,6 +29,8 @@
 #include <time.h>
 #include <unistd.h>
 
+int zchg_store_quiet = 0;   /* 1: no boot summary (libraries set it) */
+
 /* ============================================================================
  * Per-strand coalescing write buffer (internal to this translation unit)
  * ============================================================================
@@ -971,7 +973,7 @@ int zchg_store_open_ex(zchg_store_t *store,
                 "nothing loaded, writes refused\n", store_dir);
 
     /* Boot summary (set HDGL_QUIET=1 to silence) */
-    if (getenv("HDGL_QUIET")) return 0;
+    if (zchg_store_quiet || getenv("HDGL_QUIET")) return 0;
     fprintf(stderr, "[HDGL-sql] Lattice store: %s  strands=%u  index_cap=%u",
             store_dir, strand_count, store->index_cap);
     if (shard_count > 1)

@@ -99,6 +99,33 @@ int  hdgl_bind_text(hdgl_stmt *st, int i, const char *s, int len);   /* len < 0:
 int  hdgl_run(hdgl_stmt *st, hdgl_callback cb, void *user, char **errmsg);
 void hdgl_finalize(hdgl_stmt *st);
 
+/* Step API, the sqlite3 shape (for bindings): the first hdgl_step runs the
+ * statement and keeps its rows; each step then moves one row. A step after
+ * HDGL_DONE runs the statement again. Values stay valid until the next reset.
+ * Column types as sqlite3's: 1 integer, 2 float, 3 text, 5 NULL. */
+#define HDGL_ROW     100
+#define HDGL_DONE    101
+#define HDGL_INTEGER 1
+#define HDGL_FLOAT   2
+#define HDGL_TEXT    3
+#define HDGL_NULL    5
+int  hdgl_step(hdgl_stmt *st);                 /* HDGL_ROW, HDGL_DONE or HDGL_ERROR (hdgl_errmsg) */
+int  hdgl_reset(hdgl_stmt *st);                /* bindings stay */
+int  hdgl_column_count(hdgl_stmt *st);         /* also before the first step */
+const char *hdgl_column_name(hdgl_stmt *st, int i);
+int  hdgl_column_type(hdgl_stmt *st, int i);
+long long hdgl_column_int(hdgl_stmt *st, int i);
+double hdgl_column_double(hdgl_stmt *st, int i);
+const char *hdgl_column_text(hdgl_stmt *st, int i, int *len);   /* NULL for NULL */
+const char *hdgl_errmsg(hdgl_db *db);          /* the last hdgl_step error */
+int  hdgl_extended_errcode(hdgl_db *db);       /* its sqlite3 extended code when it was a key clash, else 0 */
+long long hdgl_last_rowid(hdgl_db *db);        /* integer key of the last row inserted */
+long long hdgl_total_changes(hdgl_db *db);
+int  hdgl_in_batch(hdgl_db *db);               /* inside BEGIN ... COMMIT */
+int  hdgl_stmt_readonly(hdgl_stmt *st);
+const char *hdgl_stmt_sql(hdgl_stmt *st);
+hdgl_db *hdgl_stmt_db(hdgl_stmt *st);
+
 /* Rows written by the last INSERT/UPDATE/DELETE. */
 int  hdgl_changes(hdgl_db *db);
 

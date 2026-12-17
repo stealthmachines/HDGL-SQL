@@ -86,7 +86,7 @@ static char *xstrdup(const char *s) { size_t n = strlen(s); char *p = (char *)ma
  * ============================================================================ */
 
 enum { T_NULL, T_INT, T_REAL, T_TEXT };
-typedef struct { int t; union { long long i; double r; size_t n; }; const char *s; } val;
+typedef struct val_ { int t; union { long long i; double r; size_t n; }; const char *s; } val;
 
 static val v_null(void) { val v; memset(&v, 0, sizeof v); return v; }
 static val v_int(long long i) { val v = v_null(); v.t = T_INT; v.i = i; return v; }
@@ -997,8 +997,16 @@ struct hdgl_db {
     val *params; int nparams;     /* bindings of the prepared statement now running */
     unsigned gen;                 /* bumps on CREATE/DROP: cached plans rebuild */
     int intx;                     /* inside BEGIN ... COMMIT (one batch, one seal) */
+    long long last_rowid;         /* the integer key of the last row inserted */
+    int xcode;                    /* sqlite3 extended code of the last constraint error (0 none) */
+    long long total_changes;
+    char *errmsg;                 /* the last error of hdgl_step (NULL: none) */
+    struct undo *undo; size_t nundo, cundo;   /* inside BEGIN: each key's state before it */
+    size_t *uset; size_t ucap;                /*   (index into undo, +1; 0 empty) */
+    int (*vcb)(void *user, int ncol, const struct val_ *v, char **names);   /* typed rows (hdgl_step) */
 };
 
+static void tx_forget(hdgl_db *db);
 static schema *find_schema(hdgl_db *db, const char *name) {
     for (schema *s = db->schemas; s; s = s->next) if (!strcasecmp(s->name, name)) return s;
     return NULL;
@@ -1072,6 +1080,11 @@ static int db_init(hdgl_db *db) {
     zchg_store_scan_type(db->store, SCHEMA_TYPE, load_one_schema, db);
     return HDGL_OK;
 }
+static void db_reload_schemas(hdgl_db *db) {
+    while (db->schemas) { schema *n = db->schemas->next; free_schema(db->schemas); db->schemas = n; }
+    db_init(db);
+    db->gen++;
+}
 
 int hdgl_open_ex(const char *dir, const char *secret, uint32_t strand_count, hdgl_db **out) {
     if (!out) return HDGL_ERROR;
@@ -1104,6 +1117,8 @@ void hdgl_close(hdgl_db *db) {
     if (!db) return;
     while (db->schemas) { schema *n = db->schemas->next; free_schema(db->schemas); db->schemas = n; }
     if (db->intx) { zchg_store_batch_end(db->store); db->intx = 0; }   /* an open BEGIN is committed */
+    tx_forget(db);
+    free(db->errmsg);
     if (db->owns) { zchg_store_flush(db->store); zchg_store_close(db->store); }
     free(db->secret);
     free(db);
@@ -1215,6 +1230,7 @@ typedef struct ctx {
     /* output */
     expr **oexpr; char **oname; int nout;
     hdgl_callback cb; void *user; int aborted;
+    int (*vcb)(void *user, int ncol, const val *v, char **names);   /* typed rows instead of cb */
     long long limit, offset, emitted;
     /* grouping */
     expr **aggs; int naggs, aggcap;
@@ -1748,6 +1764,11 @@ static void build_hash(ctx *c, int i) {
 static int emit_vals(ctx *c, val *v) {
     if (c->offset > 0) { c->offset--; return 0; }
     if (c->limit >= 0 && c->emitted >= c->limit) return 1;
+    if (c->vcb) {
+        c->emitted++;
+        if (c->vcb(c->user, c->nout, v, c->oname)) { c->aborted = 1; return 1; }
+        return c->limit >= 0 && c->emitted >= c->limit;
+    }
     char **sv = (char **)ar_alloc(c->ar, sizeof(char *) * (size_t)(c->nout ? c->nout : 1));
     for (int i = 0; i < c->nout; i++) sv[i] = (char *)v_str(c->ar, v[i], NULL);
     c->emitted++;
@@ -2426,6 +2447,7 @@ static int exec_select(hdgl_db *db, stmt *s, arena *pa, hdgl_callback cb, void *
     arena row = {0};
     ordt *saved_order = s->order; int saved_norder = s->norder;
     c->db = db; c->s = s; c->ar = &row; c->cb = cb; c->user = user; c->mode = S_SELECT;
+    c->vcb = db->vcb;
     if (setup_sources(c, s) == 0) {
         /* output columns */
         int ocap = 0;
@@ -2461,6 +2483,7 @@ static int exec_select(hdgl_db *db, stmt *s, arena *pa, hdgl_callback cb, void *
         }
         /* resolve */
         for (int i = 0; i < c->nout && !c->err; i++) resolve(c, c->oexpr[i], 1);
+        if (!c->err && c->vcb) c->vcb(c->user, c->nout, NULL, c->oname);   /* the columns, before any row */
         for (int i = 0; i < c->nsrc && !c->err; i++) resolve(c, c->src[i].on, 0);
         if (!c->err) resolve(c, s->where, 0);
         for (int i = 0; i < s->ngroup && !c->err; i++) resolve(c, s->group[i], 0);
@@ -2576,6 +2599,11 @@ static void ref_hex(const char *reft, const char *pk, char out[17]) {
 
 /* column affinity from the declared type, SQLite-style */
 /* SQLite's type-affinity rules, read once per column: 0 none, 1 INTEGER, 2 TEXT, 3 BLOB, 4 REAL, 5 NUMERIC */
+/* as sqlite3 tells them apart: a clash on an INTEGER PRIMARY KEY (the rowid) is
+ * SQLITE_CONSTRAINT_PRIMARYKEY, on any other key SQLITE_CONSTRAINT_UNIQUE */
+static int unique_code(schema *sc) {
+    return sc->key < 0 || (sc->defs[sc->key].type && !strcasecmp(sc->defs[sc->key].type, "INTEGER")) ? 1555 : 2067;
+}
 static int aff_code(const char *type) {
     if (!type || !*type) return 0;
     char up[64]; size_t n = strlen(type); if (n > 63) n = 63;
@@ -2660,8 +2688,78 @@ static char *row_json(schema *sc, val *vals, int *has, jobj *extra) {
     return b.s;
 }
 
+
+/* ROLLBACK: inside BEGIN, the first write to each key notes what the key held
+ * before it (or that it held nothing). ROLLBACK writes those states back, then
+ * seals the batch: the frames of the undone writes stay in the lattice's
+ * history, and the live rows are as they were at BEGIN. */
+struct undo { char *key; int had; char type[ZCHG_STORE_TYPE_MAX + 1]; char ref[ZCHG_STORE_REF_LEN]; char *json; size_t jlen; };
+static void tx_note(hdgl_db *db, const char *key) {
+    if (!db->intx || !key) return;
+    if (db->nundo * 2 >= db->ucap) {
+        size_t nc = db->ucap ? db->ucap * 2 : 1024;
+        size_t *ns = (size_t *)calloc(nc, sizeof(size_t));
+        if (!ns) abort();
+        for (size_t i = 0; i < db->nundo; i++) {
+            size_t h = (size_t)fnv(db->undo[i].key, strlen(db->undo[i].key)) & (nc - 1);
+            while (ns[h]) h = (h + 1) & (nc - 1);
+            ns[h] = i + 1;
+        }
+        free(db->uset); db->uset = ns; db->ucap = nc;
+    }
+    size_t kl = strlen(key), h = (size_t)fnv(key, kl) & (db->ucap - 1);
+    while (db->uset[h]) { if (!strcmp(db->undo[db->uset[h] - 1].key, key)) return; h = (h + 1) & (db->ucap - 1); }
+    if (db->nundo == db->cundo) { db->cundo = db->cundo ? db->cundo * 2 : 256; db->undo = (struct undo *)realloc(db->undo, db->cundo * sizeof(struct undo)); if (!db->undo) abort(); }
+    struct undo *u = &db->undo[db->nundo];
+    memset(u, 0, sizeof *u);
+    u->key = xstrdup(key);
+    zchg_store_record_t *r = zchg_store_get(db->store, key);
+    if (r && !r->deleted) {
+        u->had = 1;
+        memcpy(u->type, r->record_type, sizeof u->type);
+        memcpy(u->ref, r->lattice_ref, sizeof u->ref);
+        u->json = (char *)malloc(r->payload_len + 1);
+        if (!u->json) abort();
+        memcpy(u->json, r->payload, r->payload_len); u->json[r->payload_len] = 0; u->jlen = r->payload_len;
+    }
+    db->uset[h] = ++db->nundo;
+}
+static void tx_forget(hdgl_db *db) {
+    for (size_t i = 0; i < db->nundo; i++) { free(db->undo[i].key); free(db->undo[i].json); }
+    free(db->undo); free(db->uset);
+    db->undo = NULL; db->uset = NULL; db->nundo = db->cundo = db->ucap = 0;
+}
+static int w_put(hdgl_db *db, const char *key, const char *type, const char *ref, const char *json, size_t n) {
+    tx_note(db, key);
+    return zchg_store_put(db->store, key, type, ref, json, n);
+}
+static int w_del(hdgl_db *db, const char *key) {
+    tx_note(db, key);
+    return zchg_store_delete(db->store, key);
+}
+static void db_reload_schemas(hdgl_db *db);
+static int tx_rollback(hdgl_db *db) {
+    int rc = ZCHG_OK, schemas = 0;
+    for (size_t i = db->nundo; i-- > 0;) {
+        struct undo *u = &db->undo[i];
+        zchg_store_record_t *r = zchg_store_get(db->store, u->key);
+        int now = r && !r->deleted;
+        if ((u->had && !strcmp(u->type, SCHEMA_TYPE)) || (now && !strcmp(r->record_type, SCHEMA_TYPE))) schemas = 1;
+        int prc = ZCHG_OK;
+        if (u->had) {
+            if (!now || strcmp(r->record_type, u->type) || strcmp(r->lattice_ref, u->ref) || r->payload_len != u->jlen || memcmp(r->payload, u->json, u->jlen))
+                prc = zchg_store_put(db->store, u->key, u->type, u->ref[0] ? u->ref : NULL, u->json, u->jlen);
+        } else if (now) prc = zchg_store_delete(db->store, u->key);
+        if (prc != ZCHG_OK) rc = prc;
+    }
+    tx_forget(db);
+    for (schema *sc = db->schemas; sc; sc = sc->next) sc->rowid_known = 0;
+    if (schemas) db_reload_schemas(db);
+    return rc;
+}
+
 static int put_row(hdgl_db *db, schema *sc, const char *key, const char *json, const char *ref) {
-    int rc = zchg_store_put(db->store, key, sc->name, ref, json, strlen(json));
+    int rc = w_put(db, key, sc->name, ref, json, strlen(json));
     return rc;
 }
 
@@ -2758,6 +2856,7 @@ static int insert_rows(hdgl_db *db, schema *sc, stmt *s, const int *map, int nc,
             if (dup) {
                 if (conflict == 2) { free(keys[r]); keys[r] = NULL; continue; }
                 snprintf(msg, sizeof msg, "UNIQUE constraint failed: %s.%s", sc->name, sc->key >= 0 ? sc->defs[sc->key].name : "rowid");
+                db->xcode = unique_code(sc);
                 *err = xstrdup(msg); rc = HDGL_ERROR; break;
             }
         }
@@ -2767,11 +2866,15 @@ static int insert_rows(hdgl_db *db, schema *sc, stmt *s, const int *map, int nc,
     if (rc == HDGL_OK) {
         for (int r = 0; r < n; r++) {
             if (!keys[r]) continue;
+            tx_note(db, keys[r]);
             int prc = zchg_store_put_phi_own(db->store, keys[r], phis[r], sc->name, refs[r], jsons[r], strlen(jsons[r]));
             keys[r] = NULL; jsons[r] = NULL;       /* the store keeps them as the record's own */
             if (prc != ZCHG_OK) { snprintf(msg, sizeof msg, "store write failed (%d)", prc); *err = xstrdup(msg); rc = HDGL_ERROR; break; }
             if (pks[r]) bump_rowid(sc, pks[r]);
             else if (sc->rowid_known && pkis[r] >= sc->next_rowid) sc->next_rowid = pkis[r] + 1;
+            { long long li; double ld;
+              if (!pks[r]) db->last_rowid = pkis[r];
+              else if (text_num(pks[r], strlen(pks[r]), &li, &ld) == 1) db->last_rowid = li; }
             db->changes++;
         }
     } else { sc->next_rowid = saved_rowid; sc->rowid_known = saved_known; }
@@ -3061,21 +3164,21 @@ static int exec_update_delete(hdgl_db *db, stmt *s, char **err) {
                 for (size_t q = 0; q < c->npend; q++) if (!strcmp(c->pk_old[q], c->pk_new[i]) && strcmp(c->pk_new[q], c->pk_old[q])) clash = 0;
             }
             for (size_t q = 0; q < i && !clash; q++) if (!strcmp(c->pk_new[q], c->pk_new[i])) clash = 1;
-            if (clash) cerr(c, "UNIQUE constraint failed: %s.%s", sc->name, sc->defs[sc->key].name);
+            if (clash) { cerr(c, "UNIQUE constraint failed: %s.%s", sc->name, sc->defs[sc->key].name); db->xcode = unique_code(sc); }
         }
     }
     if (!c->err) {
         pend_sort(c);
         for (size_t i = 0; i < c->npend; i++) {
             int prc;
-            if (s->kind == S_DELETE) { prc = zchg_store_delete(db->store, c->pk_old[i]); sc->rowid_known = 0; }
+            if (s->kind == S_DELETE) { prc = w_del(db, c->pk_old[i]); sc->rowid_known = 0; }
             else {
                 if (strcmp(c->pk_old[i], c->pk_new[i])) {
                     sc->rowid_known = 0;      /* the largest rowid may have gone: next one is max + 1 again, as in SQLite */
                     zchg_store_record_t *still = zchg_store_get(db->store, c->pk_old[i]);
                     int reused = 0;
                     for (size_t q = 0; q < i; q++) if (!strcmp(c->pk_new[q], c->pk_old[i])) reused = 1;
-                    if (still && !reused) zchg_store_delete(db->store, c->pk_old[i]);
+                    if (still && !reused) w_del(db, c->pk_old[i]);
                     const char *sl = strchr(c->pk_new[i], '/');
                     if (sl) bump_rowid(sc, sl + 1);
                 }
@@ -3112,7 +3215,7 @@ static int exec_create(hdgl_db *db, stmt *s, char **err) {
     sb_puts(&b, ",\"sql\":"); json_put_str(&b, sql, len);
     sb_puts(&b, "}");
     char *key = make_key(SCHEMA_TYPE, sc->name);
-    int prc = zchg_store_put(db->store, key, SCHEMA_TYPE, NULL, b.s, b.n);
+    int prc = w_put(db, key, SCHEMA_TYPE, NULL, b.s, b.n);
     free(key); free(b.s); free(sql);
     if (prc != ZCHG_OK) { free_schema(sc); *err = xstrdup("store write failed"); return HDGL_ERROR; }
     sc->next = db->schemas; db->schemas = sc;
@@ -3138,10 +3241,10 @@ static int exec_drop(hdgl_db *db, stmt *s, char **err) {
     keylist kl = { 0 };
     zchg_store_scan_type(db->store, sc->name, keys_cb, &kl);
     if (kl.n > 1) qsort(kl.k, kl.n, sizeof(char *), key_order);
-    for (size_t i = 0; i < kl.n; i++) { zchg_store_delete(db->store, kl.k[i]); free(kl.k[i]); }
+    for (size_t i = 0; i < kl.n; i++) { w_del(db, kl.k[i]); free(kl.k[i]); }
     free(kl.k);
     char *key = make_key(SCHEMA_TYPE, sc->name);
-    zchg_store_delete(db->store, key);
+    w_del(db, key);
     free(key);
     for (schema **pp = &db->schemas; *pp; pp = &(*pp)->next) if (*pp == sc) { *pp = sc->next; break; }
     free_schema(sc);
@@ -3166,11 +3269,18 @@ static int run_stmt(hdgl_db *db, stmt *s, arena *run, hdgl_callback cb, void *us
      * so after a crash either every statement in it shows or none does */
     case S_BEGIN: if (!db->intx) { zchg_store_batch_begin(db->store); db->intx = 1; } break;
     case S_COMMIT:
+        tx_forget(db);
         if (db->intx) { db->intx = 0; if (zchg_store_batch_end(db->store) != ZCHG_OK) { *err = xstrdup("store write failed"); rc = HDGL_ERROR; } }
         else zchg_store_flush(db->store);
         break;
-    case S_ROLLBACK: *err = xstrdup("ROLLBACK is not supported: frames are appended as they are written"); rc = HDGL_ERROR; break;
+    case S_ROLLBACK:
+        if (!db->intx) { *err = xstrdup("cannot rollback - no transaction is active"); rc = HDGL_ERROR; break; }
+        if (tx_rollback(db) != ZCHG_OK) { *err = xstrdup("store write failed"); rc = HDGL_ERROR; }
+        db->intx = 0;
+        if (zchg_store_batch_end(db->store) != ZCHG_OK && rc == HDGL_OK) { *err = xstrdup("store write failed"); rc = HDGL_ERROR; }
+        break;
     }
+    if (s->kind == S_INSERT || s->kind == S_UPDATE || s->kind == S_DELETE) db->total_changes += db->changes;
     return rc;
 }
 
@@ -3221,6 +3331,13 @@ struct hdgl_stmt {
     int nparam;
     val *bind;
     char **owned;        /* text bound by copy */
+    /* hdgl_step: the run's rows, kept until the next reset */
+    int state;           /* 0 not run, 1 on rows, 2 done */
+    int hdr_only;        /* collecting column names only */
+    int ncol, ncol_known;
+    char **names;
+    arena rar;
+    val *rows; size_t nrows, crows; long pos;
 };
 
 int hdgl_prepare(hdgl_db *db, const char *sql, hdgl_stmt **out, char **errmsg) {
@@ -3315,6 +3432,8 @@ static int fast_init(hdgl_stmt *st) {
 static int fast_run(hdgl_stmt *st, hdgl_callback cb, void *user, char **err) {
     ctx *c = st->fast;
     c->cb = cb; c->user = user; c->aborted = 0;
+    c->vcb = st->db->vcb;
+    if (c->vcb) c->vcb(user, c->nout, NULL, c->oname);
     c->limit = -1; c->offset = 0; c->emitted = 0;
     row_reset(c);
     run_level(c, 0);
@@ -3343,9 +3462,141 @@ int hdgl_run(hdgl_stmt *st, hdgl_callback cb, void *user, char **errmsg) {
 void hdgl_finalize(hdgl_stmt *st) {
     if (!st) return;
     fast_drop(st);
+    free(st->rows); ar_free(&st->rar);
     if (st->owned) for (int i = 0; i < st->nparam; i++) free(st->owned[i]);
     free(st->owned); free(st->bind);
     ar_free(&st->ar);
     free(st->t); free(st->sql);
     free(st);
 }
+
+/* ============================================================================
+ * Step API (the sqlite3 shape): hdgl_step / hdgl_column_* / hdgl_reset
+ * The first step runs the statement and keeps its rows (typed values, text
+ * copied); each step then moves one row. Values stay valid until the next
+ * reset (or the step after the last row).
+ * ============================================================================ */
+
+static int step_collect(void *user, int ncol, const val *v, char **names) {
+    hdgl_stmt *st = (hdgl_stmt *)user;
+    if (!v) {                                   /* the columns, before any row */
+        st->ncol = ncol; st->ncol_known = 1;
+        st->names = (char **)ar_alloc(&st->rar, sizeof(char *) * (size_t)(ncol ? ncol : 1));
+        for (int i = 0; i < ncol; i++) st->names[i] = ar_strndup(&st->rar, names[i] ? names[i] : "", names[i] ? strlen(names[i]) : 0);
+        return 0;
+    }
+    if (st->hdr_only) return 1;
+    if ((st->nrows + 1) * (size_t)ncol > st->crows) {
+        st->crows = st->crows ? st->crows * 2 : 64;
+        while (st->crows < (st->nrows + 1) * (size_t)ncol) st->crows *= 2;
+        st->rows = (val *)realloc(st->rows, st->crows * sizeof(val));
+        if (!st->rows) abort();
+    }
+    val *o = &st->rows[st->nrows * (size_t)ncol];
+    for (int i = 0; i < ncol; i++) {
+        o[i] = v[i];
+        if (v[i].t == T_TEXT) o[i].s = ar_strndup(&st->rar, v[i].s ? v[i].s : "", v[i].s ? v[i].n : 0);
+    }
+    st->nrows++;
+    return 0;
+}
+
+static void db_set_err(hdgl_db *db, char *err) { free(db->errmsg); db->errmsg = err; }
+
+int hdgl_reset(hdgl_stmt *st) {
+    if (!st) return HDGL_ERROR;
+    st->state = 0; st->nrows = 0; st->pos = -1;
+    if (st->ncol_known) {                       /* keep the names across the reset */
+        char **keep = (char **)malloc(sizeof(char *) * (size_t)(st->ncol ? st->ncol : 1));
+        if (!keep) abort();
+        for (int i = 0; i < st->ncol; i++) keep[i] = xstrdup(st->names[i]);
+        ar_reset(&st->rar);
+        st->names = (char **)ar_alloc(&st->rar, sizeof(char *) * (size_t)(st->ncol ? st->ncol : 1));
+        for (int i = 0; i < st->ncol; i++) { st->names[i] = ar_strndup(&st->rar, keep[i], strlen(keep[i])); free(keep[i]); }
+        free(keep);
+    } else ar_reset(&st->rar);
+    return HDGL_OK;
+}
+
+int hdgl_step(hdgl_stmt *st) {
+    if (!st) return HDGL_ERROR;
+    if (st->state == 2) hdgl_reset(st);        /* a step after DONE runs it again, as sqlite3 does */
+    if (st->state == 0) {
+        hdgl_db *db = st->db;
+        char *err = NULL;
+        st->nrows = 0; st->pos = -1; st->hdr_only = 0;
+        db->xcode = 0;
+        if (st->s.kind != S_SELECT) { st->ncol = 0; st->ncol_known = 1; }
+        db->vcb = step_collect;
+        int rc = hdgl_run(st, NULL, st, &err);
+        db->vcb = NULL;
+        if (rc != HDGL_OK) { db_set_err(db, err ? err : xstrdup("error")); st->state = 2; return HDGL_ERROR; }
+        db_set_err(db, NULL);
+        st->state = 1;
+    }
+    if (st->state == 1 && (size_t)(++st->pos) < st->nrows) return HDGL_ROW;
+    st->state = 2;
+    return HDGL_DONE;
+}
+
+int hdgl_column_count(hdgl_stmt *st) {
+    if (!st) return 0;
+    if (!st->ncol_known) {
+        if (st->s.kind != S_SELECT) { st->ncol = 0; st->ncol_known = 1; return 0; }
+        /* before the first step: run up to the first row (a SELECT writes nothing) */
+        hdgl_db *db = st->db; char *err = NULL;
+        size_t keep_n = st->nrows;
+        st->hdr_only = 1; db->vcb = step_collect;
+        hdgl_run(st, NULL, st, &err);
+        db->vcb = NULL; st->hdr_only = 0; st->nrows = keep_n;
+        free(err);
+        if (!st->ncol_known) { st->ncol = 0; st->ncol_known = 1; }
+    }
+    return st->ncol;
+}
+const char *hdgl_column_name(hdgl_stmt *st, int i) {
+    if (i < 0 || i >= hdgl_column_count(st)) return NULL;
+    return st->names[i];
+}
+static const val *cell(hdgl_stmt *st, int i) {
+    if (!st || st->state != 1 || st->pos < 0 || (size_t)st->pos >= st->nrows || i < 0 || i >= st->ncol) return NULL;
+    return &st->rows[(size_t)st->pos * (size_t)st->ncol + (size_t)i];
+}
+int hdgl_column_type(hdgl_stmt *st, int i) {
+    const val *v = cell(st, i);
+    if (!v) return HDGL_NULL;
+    switch (v->t) { case T_INT: return HDGL_INTEGER; case T_REAL: return HDGL_FLOAT; case T_TEXT: return HDGL_TEXT; default: return HDGL_NULL; }
+}
+long long hdgl_column_int(hdgl_stmt *st, int i) {
+    const val *v = cell(st, i);
+    if (!v) return 0;
+    if (v->t == T_INT) return v->i;
+    if (v->t == T_REAL) return (long long)v->r;
+    if (v->t == T_TEXT) return strtoll(v->s, NULL, 10);
+    return 0;
+}
+double hdgl_column_double(hdgl_stmt *st, int i) {
+    const val *v = cell(st, i);
+    if (!v) return 0;
+    if (v->t == T_INT) return (double)v->i;
+    if (v->t == T_REAL) return v->r;
+    if (v->t == T_TEXT) return strtod(v->s, NULL);
+    return 0;
+}
+const char *hdgl_column_text(hdgl_stmt *st, int i, int *len) {
+    const val *v = cell(st, i);
+    if (!v || v->t == T_NULL) { if (len) *len = 0; return NULL; }
+    if (v->t == T_TEXT) { if (len) *len = (int)v->n; return v->s; }
+    size_t l = 0;
+    const char *t = v_str(&st->rar, *v, &l);
+    if (len) *len = (int)l;
+    return t;
+}
+int hdgl_extended_errcode(hdgl_db *db) { return db ? db->xcode : 0; }
+const char *hdgl_errmsg(hdgl_db *db) { return db && db->errmsg ? db->errmsg : "not an error"; }
+long long hdgl_last_rowid(hdgl_db *db) { return db ? db->last_rowid : 0; }
+long long hdgl_total_changes(hdgl_db *db) { return db ? db->total_changes : 0; }
+int hdgl_in_batch(hdgl_db *db) { return db ? db->intx : 0; }
+int hdgl_stmt_readonly(hdgl_stmt *st) { return st && st->s.kind == S_SELECT; }
+const char *hdgl_stmt_sql(hdgl_stmt *st) { return st ? st->sql : NULL; }
+hdgl_db *hdgl_stmt_db(hdgl_stmt *st) { return st ? st->db : NULL; }

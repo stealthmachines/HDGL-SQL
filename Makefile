@@ -47,7 +47,7 @@ MIGRATE_BIN      = hdgl_from_sqlite
 MIGRATE_BACK_SRC = hdgl_to_sqlite.c
 MIGRATE_BACK_BIN = hdgl_to_sqlite
 
-.PHONY: all shared test test-sql test-seal asm test-asm test-asm-sql test-asm-prep bench-asm metal-extract shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
+.PHONY: all shared test test-sql test-seal asm test-asm test-asm-sql test-asm-prep sqlite3 test-sqlite3-py bench-asm metal-extract shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
 
 all: $(OBJDIR) $(LIB_STATIC)
 	@echo "Built: $(LIB_STATIC)"
@@ -68,6 +68,32 @@ $(OBJDIR)/%.o: $(SRCDIR)/%.c $(HEADERS)
 # ============================================================================
 
 shared: $(OBJDIR) $(LIB_SHARED)
+
+# ============================================================================
+# The sqlite3 C API on HDGL-SQL: a drop-in libsqlite3.so.0
+# ============================================================================
+# sqlite3/libsqlite3.so.0 (+ libsqlite3.so link): put that folder first on
+# LD_LIBRARY_PATH and programs or bindings that link the system sqlite3 run on
+# HDGL-SQL. sqlite3/libhdgl_sqlite3.a links it in statically.
+SQLITE3_DIR = sqlite3
+sqlite3: $(OBJDIR) $(OBJECTS) src/hdgl_sqlite3.c include/compat/sqlite3.h
+	@mkdir -p $(SQLITE3_DIR)
+	$(CC) $(CFLAGS) -I$(INCDIR)/compat -I$(INCDIR) -c src/hdgl_sqlite3.c -o $(OBJDIR)/hdgl_sqlite3.o
+	$(CC) -shared -Wl,-soname,libsqlite3.so.0 -o $(SQLITE3_DIR)/libsqlite3.so.0 $(OBJDIR)/hdgl_sqlite3.o $(OBJECTS) $(LDFLAGS)
+	@ln -sf libsqlite3.so.0 $(SQLITE3_DIR)/libsqlite3.so
+	ar rcs $(SQLITE3_DIR)/libhdgl_sqlite3.a $(OBJDIR)/hdgl_sqlite3.o $(OBJECTS)
+	@cp include/compat/sqlite3.h $(SQLITE3_DIR)/sqlite3.h
+	@echo "Built: $(SQLITE3_DIR)/libsqlite3.so.0 (the sqlite3 C API on HDGL-SQL), libhdgl_sqlite3.a, sqlite3.h"
+
+# Python's own sqlite3 module, on real SQLite and on HDGL-SQL: same output
+PY3 ?= $(shell for p in python3.13 python3.12 python3.11 python3; do q=$$(command -v $$p) && $$q -c "import _sqlite3,sys; sys.exit(0 if hasattr(_sqlite3,'__file__') else 1)" 2>/dev/null && echo $$q && break; done)
+test-sqlite3-py: sqlite3
+	@test -n "$(PY3)" || (echo "needs a python3 whose sqlite3 module links libsqlite3.so.0"; exit 1)
+	@$(PY3) tests/py_sqlite3_compat.py /tmp/hdgl_pyc_real.db > /tmp/hdgl_pyc_real.txt 2>&1
+	@LD_LIBRARY_PATH=$(CURDIR)/$(SQLITE3_DIR) $(PY3) -c "import sqlite3,sys; print('python', sys.version.split()[0], 'sqlite3 module, library reports', sqlite3.sqlite_version)"
+	@LD_LIBRARY_PATH=$(CURDIR)/$(SQLITE3_DIR) ldd $$($(PY3) -c "import _sqlite3; print(_sqlite3.__file__)") | grep sqlite
+	@LD_LIBRARY_PATH=$(CURDIR)/$(SQLITE3_DIR) $(PY3) tests/py_sqlite3_compat.py /tmp/hdgl_pyc_hdgl.db > /tmp/hdgl_pyc_hdgl.txt 2>&1
+	@diff /tmp/hdgl_pyc_real.txt /tmp/hdgl_pyc_hdgl.txt && echo "Python sqlite3 on HDGL-SQL: $$(grep -c . /tmp/hdgl_pyc_hdgl.txt) lines, the same as on SQLite. PASS" || (echo "Python sqlite3 compat FAIL"; exit 1)
 
 $(LIB_SHARED): $(OBJECTS)
 	$(CC) -shared -o $@ $^ $(LDFLAGS)
@@ -158,7 +184,7 @@ resign: tools/hdgl_resign.c all
 clean:
 	@rm -rf $(OBJDIR) $(LIB_STATIC) $(LIB_SHARED) $(TEST_BIN) $(TEST_SRC) \
 	        $(BENCH_BIN) $(BENCH_SQLITE_BIN) $(MIGRATE_BIN) $(MIGRATE_BACK_BIN) \
-	        $(SHELL_BIN) $(RESIGN_BIN) test_sql bench_sql bench_asm test_asm test_asm_sql hdgl_metal_extract
+	        $(SHELL_BIN) $(RESIGN_BIN) test_sql bench_sql bench_asm test_asm test_asm_sql test_asm_prep hdgl_metal_extract $(SQLITE3_DIR)
 	@echo "Cleaned"
 
 # ============================================================================
@@ -215,6 +241,8 @@ help:
 	@echo "  make test-asm      Hand-written asm store vs C: byte-identical files, cross-open"
 	@echo "  make test-asm-sql  SQL subset in asm vs the C front end: same answers, same rows"
 	@echo "  make test-asm-prep asm prepared statements (prepare/bind/step/column) vs C, + key-lane speed"
+	@echo "  make sqlite3       sqlite3/libsqlite3.so.0: the sqlite3 C API on HDGL-SQL (drop-in)"
+	@echo "  make test-sqlite3-py  Python's sqlite3 module on SQLite and on HDGL-SQL: same output"
 	@echo "  make metal-extract Tool: copy the store off an hdgl_router64 disk image for the C build"
 	@echo "  make bench-asm     Raw store speed, asm vs C"
 	@echo "  make shell         Build hdglsql, the sqlite3-style shell"

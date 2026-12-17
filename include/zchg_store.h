@@ -229,6 +229,9 @@ int  zchg_store_flush(zchg_store_t *store);
  */
 int  zchg_store_seal_state(const zchg_store_t *store);
 
+/* 1: open prints no boot summary (the sqlite3 library sets it). */
+extern int zchg_store_quiet;
+
 /*
  * zchg_store_put — write a record into the lattice.
  * Returns ZCHG_OK (0), ZCHG_ERR (-1), or ZCHG_ERR_WRONG_SHARD (-2).
