@@ -1,5 +1,5 @@
 /*
- * hdglsql.c  —  interactive shell for HDGL-SQL v0.4 (feels like sqlite3)
+ * hdglsql.c  —  interactive shell for HDGL-SQL v0.5 (feels like sqlite3)
  *
  *   hdglsql [-key SECRET] [-strands N] DIR ["SQL; SQL; ..."]
  *
@@ -17,7 +17,13 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
-#include <unistd.h>
+#if defined(_WIN32)
+# include "hdgl_port.h"
+# define isatty _isatty
+# define setenv(n, v, o) (getenv(n) && !(o) ? 0 : _putenv_s((n), (v)))
+#else
+# include <unistd.h>
+#endif
 
 enum { MODE_LIST, MODE_COLUMN, MODE_BOX, MODE_JSON, MODE_CSV, MODE_LINE };
 
@@ -294,7 +300,7 @@ int main(int argc, char **argv) {
     int interactive = !sql && isatty(0);
     if (interactive) {
         sh.mode = MODE_BOX; sh.headers = 1;
-        printf("HDGL-SQL v0.4  store %s  (%u strands%s)\nEnter \".help\" for usage hints.\n", dir,
+        printf("HDGL-SQL v0.5  store %s  (%u strands%s)\nEnter \".help\" for usage hints.\n", dir,
                hdgl_store(db)->strand_count, key && *key ? ", signed" : ", UNSIGNED: no -key / HDGL_SECRET");
     }
     int rc = 0;

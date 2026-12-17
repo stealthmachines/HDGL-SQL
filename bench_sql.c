@@ -1,4 +1,4 @@
-/* bench_sql.c — the same SQL through HDGL-SQL v0.4 and the SQLite C API.  `make bench-sql` (needs libsqlite3-dev)
+/* bench_sql.c — the same SQL through HDGL-SQL v0.5 and the SQLite C API.  `make bench-sql` (needs libsqlite3-dev)
  * Two lanes on each side: SQL text every call (hdgl_exec / sqlite3_exec) and prepared statements
  * (hdgl_prepare+bind+run / sqlite3_prepare_v2+bind+step). */
 #define _POSIX_C_SOURCE 200809L

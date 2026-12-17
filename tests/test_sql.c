@@ -1,5 +1,5 @@
 /*
- * test_sql.c — HDGL-SQL v0.4 SQL layer tests.  `make test-sql`
+ * test_sql.c — HDGL-SQL v0.5 SQL layer tests.  `make test-sql`
  */
 #define _POSIX_C_SOURCE 200809L
 #include "hdgl_sql.h"
@@ -245,6 +245,34 @@ int main(void) {
         }
         hdgl_finalize(st); hdgl_free(e);
     }
+
+    /* compound SELECT, subqueries in FROM, LIKE ... ESCAPE, CASE, CAST: answers taken from SQLite */
+    q(db, "CREATE TABLE ca (id INTEGER PRIMARY KEY, name TEXT, n INTEGER)", "");
+    q(db, "CREATE TABLE cb (id INTEGER PRIMARY KEY, name TEXT, n INTEGER)", "");
+    q(db, "INSERT INTO ca (name, n) VALUES ('ann', 1), ('bob', 2), ('cy', 3), ('bob', 2)", "");
+    q(db, "INSERT INTO cb (name, n) VALUES ('bob', 2), ('dee', 4), ('ann', 9)", "");
+    q(db, "SELECT name FROM ca UNION SELECT name FROM cb", "ann;bob;cy;dee");
+    q(db, "SELECT name FROM ca UNION ALL SELECT name FROM cb", "ann;bob;cy;bob;bob;dee;ann");
+    q(db, "SELECT name, n FROM ca INTERSECT SELECT name, n FROM cb", "bob|2");
+    q(db, "SELECT name FROM ca EXCEPT SELECT name FROM cb", "cy");
+    q(db, "SELECT name, n FROM ca UNION SELECT name, n FROM cb ORDER BY n DESC, name", "ann|9;dee|4;cy|3;bob|2;ann|1");
+    q(db, "SELECT name AS who FROM ca UNION ALL SELECT name FROM cb ORDER BY who LIMIT 3 OFFSET 1", "ann;bob;bob");
+    q(db, "SELECT 'TABLE' UNION SELECT 'VIEW' UNION SELECT 'SYSTEM TABLE'", "SYSTEM TABLE;TABLE;VIEW");
+    q(db, "SELECT * FROM (SELECT name, n * 10 AS t FROM ca WHERE n > 1) WHERE t < 30 ORDER BY name", "bob|20;bob|20");
+    q(db, "SELECT q.name, COUNT(*) FROM (SELECT name FROM ca UNION ALL SELECT name FROM cb) AS q GROUP BY q.name ORDER BY 2 DESC, 1", "bob|3;ann|2;cy|1;dee|1");
+    q(db, "SELECT x.name, cb.n FROM (SELECT DISTINCT name FROM ca) x JOIN cb ON cb.name = x.name ORDER BY x.name", "ann|9;bob|2");
+    q(db, "SELECT name AS label FROM (SELECT name FROM ca) WHERE label LIKE 'b%'", "bob;bob");
+    q(db, "SELECT 'a_b' LIKE 'a\\_b' ESCAPE '\\', 'axb' LIKE 'a\\_b' ESCAPE '\\', '10%' LIKE '10!%' ESCAPE '!', like('a%', 'abc'), like('x', NULL)", "1|0|1|1|NULL");
+    q(db, "SELECT COUNT(*) FROM (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 2)", "3");
+    q(db, "SELECT id, CASE WHEN n > 2 THEN 'big' WHEN n = 1 THEN 'one' ELSE 'small' END FROM ca ORDER BY id", "1|one;2|small;3|big;4|small");
+    q(db, "SELECT id, CASE name WHEN 'ann' THEN 1 WHEN 'bob' THEN 2 END FROM ca ORDER BY id", "1|1;2|2;3|NULL;4|2");
+    q(db, "SELECT CASE 1 WHEN 1.0 THEN 'eq' ELSE 'ne' END, CASE NULL WHEN NULL THEN 'x' ELSE 'y' END, CASE WHEN 0 THEN 1 END", "eq|y|NULL");
+    q(db, "SELECT SUM(CASE WHEN n > 1 THEN 1 ELSE 0 END) FROM ca", "3");
+    q(db, "SELECT CAST('12abc' AS INTEGER), CAST(' 1.9' AS INTEGER), CAST('abc' AS INTEGER), CAST(-2.7 AS INTEGER), CAST('1e3' AS INTEGER)", "12|1|0|-2|1");
+    q(db, "SELECT CAST('3.5x' AS REAL), CAST(7 AS REAL), CAST(12 AS TEXT), typeof(CAST(12 AS TEXT)), CAST('3.0' AS NUMERIC), typeof(CAST('3.0' AS NUMERIC)), CAST('5' AS VARCHAR(10))", "3.5|7.0|12|text|3|integer|5");
+    qerr(db, "SELECT name FROM ca UNION SELECT name, n FROM cb", "do not have the same number of result columns");
+    qerr(db, "SELECT name FROM ca UNION SELECT name FROM cb ORDER BY nope", "ORDER BY term does not match");
+    qerr(db, "SELECT 'x' LIKE 'x' ESCAPE 'ab'", "ESCAPE expression must be a single character");
 
     /* reopen: everything comes back from the signed strand files */
     hdgl_close(db);

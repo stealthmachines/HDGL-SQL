@@ -1,0 +1,9 @@
+lib: HDGL-SQL v0.5 sqlite3 C API
+exec 0
+pass 1 id=1,name=apple,price=0.5 | id=2,name=pear,price=0.75 | id=3,name=fig,price=2.0
+pass 1 SUM(price)=3.25,COUNT(*)=3,big=9999999999999999999800000000000000000001
+pass 1 user_version=3
+pass 2 id=1,name=apple,price=0.5 | id=2,name=pear,price=0.75 | id=3,name=fig,price=2.0
+pass 2 SUM(price)=3.25,COUNT(*)=3,big=9999999999999999999800000000000000000001
+pass 2 user_version=3
+files strand_0_point.hdgl strand_1_line.hdgl strand_2_triangle.hdgl strand_3_tetrahedron.hdgl strand_4_pentachoron.hdgl strand_5_hexacross.hdgl strand_6_heptacube.hdgl strand_7_octacube.hdgl signs.hdgl

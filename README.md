@@ -4,6 +4,17 @@ HDGL-SQL is an embeddable storage engine — a compiled library (`libhdglsql.a` 
 
 It stores signed binary frames in append-only strand files, with deterministic key routing by phi-tau hash and EMA-based analog authority signaling.
 
+**v0.5 (what is new since v0.4): it goes wherever SQLite goes.**
+
+- **Every common SQLite binding runs on it, checked against real SQLite.** Python `sqlite3`, C, C++ (SQLiteCpp), PHP (`SQLite3` and `PDO_SQLITE`), Ruby (`sqlite3` gem), Go (`mattn/go-sqlite3`), Rust (`rusqlite`), .NET (`Microsoft.Data.Sqlite`), Java/Kotlin (`sqlite-jdbc`, including the metadata calls GUI tools use), Node (`better-sqlite3`) and the browser (`sql.js`): each one runs the same script on SQLite and on HDGL-SQL, and the output is the same line for line. `sh tests/bindings/run.sh` repeats it. See [Universality](#universality-bindings-exe-elf-wasm).
+- **All 287 functions of the sqlite3 C API** (the same set the system `libsqlite3.so.0` exports), with SQLite's real `sqlite3.h` shapes and constants, so bindings compile and load unchanged.
+- **One-file build:** `make amalgamation` writes `dist/amalgamation/sqlite3.c` + `sqlite3.h`. Anything that compiles SQLite from its one file (better-sqlite3, rusqlite `bundled`, SQLiteCpp, sql.js) compiles HDGL-SQL instead.
+- **exe and elf:** `make elf` (static Linux x86-64 `hdglsql` + `libsqlite3.so.0`), `make elf-arm64`, `make windows` (`hdglsql.exe`, `sqlite3.dll` exporting the same functions, needing only `KERNEL32` and `msvcrt`), `make wasm` (`hdgl-sqlite3.wasm`), `make sqljs` (sql.js on HDGL-SQL). A small port layer (`include/hdgl_port.h`) is the only OS-specific code.
+- **More SQL:** `UNION` / `UNION ALL` / `INTERSECT` / `EXCEPT`, subqueries in `FROM`, `CASE`, `CAST`, `LIKE ... ESCAPE`, `SAVEPOINT` / `RELEASE` / `ROLLBACK TO`, `BEGIN DEFERRED|IMMEDIATE|EXCLUSIVE`, `sqlite_master` / `sqlite_schema`, and the functions `iif nullif quote char instr replace trim ltrim rtrim unicode hex sign like random last_insert_rowid changes total_changes`.
+- **PRAGMA** answered the way bindings expect: `table_info`, `table_xinfo`, `table_list`, `foreign_key_list`, `database_list`, `integrity_check`, `user_version` and `application_id` (kept in the store, signed like any row), `foreign_keys`, and the rest accepted and echoed.
+- **User functions** (`sqlite3_create_function`, scalar) work in every binding above.
+- Same on-disk format and signs as v0.4: a v0.4 store opens in v0.5 as it is.
+
 **v0.4 (what is new since the v0.3 branch):**
 
 - **One sign per statement** replaces v0.3's one seal. Every statement gets one 20-byte sign over exactly the bytes it wrote, chained to the sign before it, in `signs.hdgl`. See [One sign per statement](#one-sign-per-statement).
@@ -23,7 +34,7 @@ It stores signed binary frames in append-only strand files, with deterministic k
 
 **v0.2 added:** arbitrary strand count (8–256, power-of-2), a dynamic growing index (up to 16 M slots), shard-aware multi-node routing, and per-store write buffers with no static globals.
 
-## v0.4 in one minute
+## v0.5 in one minute
 
 ```bash
 make shell
@@ -31,7 +42,7 @@ make shell
 ```
 
 ```
-HDGL-SQL v0.4  store ./mydb  (8 strands, signed)
+HDGL-SQL v0.5  store ./mydb  (8 strands, signed)
 hdglsql> CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER DEFAULT 0);
 hdglsql> CREATE TABLE posts (id INTEGER PRIMARY KEY, owner INTEGER REFERENCES users, title TEXT, score REAL);
 hdglsql> INSERT INTO users (name, age) VALUES ('alice', 31), ('bob', 27), ('carol', 45);
@@ -106,23 +117,27 @@ Tables with no `CREATE TABLE` still work: any `record_type` written with the raw
 
 Every row also has these read-only columns: `rowid`, `_key`, `_phi` (16-hex phi address), `_parent` (lattice_ref), `_strand`, `_authority` (EMA), `_ts` (ms), `_type`, `_payload` (raw JSON), and in `HISTORY` queries `_deleted`.
 
-## SQL dialect (v0.4)
+## SQL dialect (v0.5)
 
 ```
 CREATE TABLE [IF NOT EXISTS] t (col [type] [PRIMARY KEY] [NOT NULL] [DEFAULT lit] [REFERENCES u], ...
                                 [, PRIMARY KEY (col)] [, FOREIGN KEY (col) REFERENCES u])
 DROP TABLE [IF EXISTS] t
 INSERT [OR REPLACE | OR IGNORE] INTO t [(cols)] VALUES (...), (...)
-SELECT [DISTINCT] cols FROM t [AS a] [HISTORY]
+SELECT [DISTINCT] cols FROM t [AS a] [HISTORY] | ( SELECT ... ) [AS a]
        [[LEFT] JOIN u [AS b] ON expr | , u] ...
        [WHERE expr] [GROUP BY expr, ...] [HAVING expr]
+  [ UNION [ALL] | INTERSECT | EXCEPT  SELECT ... ] ...
        [ORDER BY expr [ASC|DESC], ...] [LIMIT n [OFFSET m]]
 UPDATE t SET col = expr, ... [WHERE expr]
 DELETE FROM t [WHERE expr]
-BEGIN / COMMIT
+BEGIN [DEFERRED | IMMEDIATE | EXCLUSIVE] [TRANSACTION] / COMMIT / ROLLBACK
+SAVEPOINT name / RELEASE [SAVEPOINT] name / ROLLBACK [TRANSACTION] TO [SAVEPOINT] name
 ```
 
-Expressions: literals, columns, `+ - * / % ||`, `= == != <> < <= > >=`, `AND OR NOT`, `IS [NOT] NULL`, `IS [NOT]`, `[NOT] LIKE`, `[NOT] IN (...)`, `[NOT] BETWEEN`. Functions: `LOWER UPPER LENGTH ABS ROUND SUBSTR COALESCE IFNULL TYPEOF MIN MAX` (scalar) and `PHI(text)` (the phi address of a key). Aggregates: `COUNT(*) COUNT SUM AVG MIN MAX TOTAL`.
+Expressions: literals, columns, `+ - * / % ||`, `= == != <> < <= > >=`, `AND OR NOT`, `IS [NOT] NULL`, `IS [NOT]`, `[NOT] LIKE [ESCAPE c]`, `[NOT] IN (...)`, `[NOT] BETWEEN`, `CASE [x] WHEN ... THEN ... [ELSE ...] END`, `CAST(x AS type)`. Functions: `LOWER UPPER LENGTH ABS ROUND SUBSTR COALESCE IFNULL IIF NULLIF TYPEOF MIN MAX QUOTE CHAR INSTR REPLACE TRIM LTRIM RTRIM UNICODE HEX SIGN LIKE RANDOM LAST_INSERT_ROWID CHANGES TOTAL_CHANGES` (scalar) and `PHI(text)` (the phi address of a key). Aggregates: `COUNT(*) COUNT SUM AVG MIN MAX TOTAL`. `sqlite_master` / `sqlite_schema` list the tables in SQLite's columns (`type name tbl_name rootpage sql`).
+
+Compound `SELECT`s and subqueries in `FROM` work the way SQLite's do: each part runs as its own `SELECT`, the parts combine left to right, `UNION` / `INTERSECT` / `EXCEPT` give each row once (in sorted order when there is no `ORDER BY`), and a compound's `ORDER BY` names a result column by number or name. A subquery in `FROM` is run first; its rows then act as a table with exactly its columns (`*` included, even when it has no rows). Its answers are checked against SQLite in `make test-sql`. These are C-build features; the asm subset does not parse them.
 
 Behaviour follows SQLite where it is cheap to: column type affinity (`INTEGER` columns turn `'45'` into `45`, `REAL` keeps `1.0`), three-valued NULL logic, integer division, NULL on divide by zero, auto-assigned integer primary keys, select-list aliases usable in `WHERE`/`GROUP BY`/`HAVING`/`ORDER BY`, plain scans come out in primary-key order, `GROUP BY` output sorted by the group terms. A multi-row `INSERT` checks every row before writing any.
 
@@ -163,9 +178,9 @@ The raw store is fast; what costs time in a SQL engine is the work around it. HD
 - **Batched writes, one sign:** each `INSERT`/`UPDATE`/`DELETE` statement is written with one `write()` per strand (`zchg_store_batch_begin/end`), and its sign is appended once at its end. Frames are not signed one by one; each strand's bytes go into the statement's strand chain as they are written.
 - **Smaller costs:** records come from slabs of 1024 (rows written together sit together), the store keeps the key and row text the SQL layer built instead of copying them (`zchg_store_put_phi_own`), and numbers are formatted and parsed without `printf`/`strtod` where the result is provably the same (checked against them on millions of random values).
 
-### Not in v0.4
+### Not in v0.5
 
-Subqueries, `UNION`, views, triggers, secondary indexes, `UNIQUE`/`CHECK` constraints, composite primary keys, more than one `REFERENCES` column per table, concurrent writers. Statements using these fail with a plain error rather than being ignored.
+Subqueries inside expressions (`(SELECT ...)` as a value, `IN (SELECT ...)`, `EXISTS`), correlated subqueries, `WITH` (CTEs), window functions, `GLOB` / `REGEXP`, `COLLATE`, views, triggers, secondary indexes, `UNIQUE`/`CHECK` constraints, composite primary keys, more than one `REFERENCES` column per table, `BLOB` values, aggregate user functions, concurrent writers. Statements using these fail with a plain error rather than being ignored.
 
 `BEGIN` ... `COMMIT` is one signed unit: its sign is written once, at `COMMIT`, so after a crash either all of it shows or none of it does. `ROLLBACK` (C front end) writes the old version of every row the transaction touched back, so the transaction and its undoing are both in the history and the result is signed as one statement; the asm subset refuses `ROLLBACK`. Closing the shell with a `BEGIN` still open commits it; the `sqlite3` API rolls it back, as SQLite does.
 
@@ -231,7 +246,7 @@ make               # libhdglsql.a
 make shared        # libhdglsql.so
 make shell         # ./hdglsql
 make test          # store smoke test
-make test-sql      # SQL layer tests (96 checks)
+make test-sql      # SQL layer tests (458 checks)
 make sqlite3       # sqlite3/libsqlite3.so.0 + libhdgl_sqlite3.a: the sqlite3 C API on HDGL-SQL
 make test-sqlite3-py # Python's sqlite3 module on SQLite and on HDGL-SQL: same output
 make test-sqlite3-c  # a sqlite3 C API program on SQLite and on HDGL-SQL: same output
@@ -249,6 +264,14 @@ make bench-sql     # the same SQL through HDGL-SQL and SQLite (needs libsqlite3-
 make bench-sqlite  # SQLite C API benchmark
 make migrate       # hdgl_from_sqlite  (needs libsqlite3-dev)
 make migrate-back  # hdgl_to_sqlite    (needs libsqlite3-dev)
+make amalgamation # dist/amalgamation/sqlite3.c + sqlite3.h: everything as one C file
+make elf           # dist/linux-x86_64: static hdglsql + hdgl_resign, libsqlite3.so.0, libhdglsql.a, sqlite3.h
+make elf-arm64     # dist/linux-arm64: the same for 64-bit ARM (needs aarch64-linux-gnu-gcc)
+make windows       # dist/windows-x86_64: hdglsql.exe, hdgl_resign.exe, sqlite3.dll (+ .def, import lib) (needs mingw-w64)
+make wasm          # dist/wasm: hdgl-sqlite3.wasm + its loader, and hdgl-sqlite3.single.js (wasm inside) (needs emcc)
+make sqljs SQLJS=<sql.js checkout>   # dist/sqljs: sql.js on HDGL-SQL (needs emcc)
+make dist          # amalgamation + elf + windows
+sh tests/bindings/run.sh   # every binding on SQLite and on HDGL-SQL: same output (see Universality)
 make clean
 ```
 
@@ -334,9 +357,47 @@ Differences, plainly:
 
 - The filename is a **directory** (the strand files and `signs.hdgl`); `:memory:` is a temporary directory removed at close. The secret comes from the URI (`file:db?key=...`), else `$HDGL_KEY`, else a fixed default (then anyone can write valid signs: set a key).
 - It does not read or write SQLite files (`hdgl_from_sqlite` / `hdgl_to_sqlite` convert).
-- The SQL is HDGL-SQL's dialect (above), not all of SQLite's. A `SELECT` from a table never created returns no rows instead of an error. BLOBs (`SQLITE_MISMATCH`: rows are JSON text), user functions and collations, the backup API (copy the directory instead), extensions and authorizer callbacks return an error with a plain message instead of working. Uncommitted work is rolled back at close.
-- It reports itself as SQLite 3.46.1 (`sqlite3_libversion`), because bindings check the version.
-- Bindings that compile SQLite into themselves (for example `better-sqlite3` and `rusqlite` with its `bundled` feature) and pure rewrites (`modernc.org/sqlite`, Limbo/Turso, `sql.js` and SQLite WASM) do not load `libsqlite3`, so they keep using SQLite; they need to be built against the system library to use this. Only Python's module and C have been tried here.
+- The SQL is HDGL-SQL's dialect (above), not all of SQLite's. Through the sqlite3 API a name that is no table and has no rows is `no such table` at prepare, as in SQLite (the native `hdgl_*` API still reads it as an empty record type). BLOBs (`SQLITE_MISMATCH`: rows are JSON text), aggregate and window user functions, collations, virtual tables, the backup API (copy the directory instead), extensions and authorizer callbacks return an error with a plain message instead of working. Uncommitted work is rolled back at close.
+- Integers past 64 bits stay exact (see above) and come back as `TEXT` digits; SQLite would have turned them into a `REAL`.
+- It reports itself as SQLite 3.46.1 (`sqlite3_libversion`), because bindings check the version; `sqlite3_sourceid()` says `HDGL-SQL v0.5 sqlite3 C API`.
+
+## Universality: bindings, exe, elf, wasm
+
+Two ways in, and every SQLite binding uses one of them:
+
+1. **Load the library.** A binding that links the system SQLite (`libsqlite3.so.0`, `sqlite3.dll`) runs on HDGL-SQL when HDGL-SQL's library comes first: `LD_LIBRARY_PATH=dist/linux-x86_64` on Linux, `sqlite3.dll` next to the program (or first on `PATH`) on Windows. Nothing in the binding changes.
+2. **Compile the one file.** A binding that compiles SQLite's `sqlite3.c` into itself compiles `dist/amalgamation/sqlite3.c` (from `make amalgamation`) instead; it has the same functions, constants and `sqlite3.h` structures.
+
+Checked here, each against real SQLite with the same script (`tests/bindings/`, `sh tests/bindings/run.sh`; the HDGL-SQL run must also leave a signed store directory behind, which proves the binding really loaded HDGL-SQL):
+
+| Language | Binding (version tried) | Way in | Result |
+|----------|------------------------|--------|--------|
+| Python | `sqlite3` module (3.13) | library | same 41 lines |
+| C | sqlite3 C API | library or one file | same 43 lines (`make test-sqlite3-c`) |
+| C++ | SQLiteCpp | library | same 13 lines |
+| PHP | `SQLite3` + `PDO_SQLITE` (PHP 8.3) | library | same 16 lines, incl. a user function and `PRAGMA table_info` |
+| Ruby | `sqlite3` gem 2.10 (`--enable-system-libraries`) | library | same 14 lines, incl. a transaction block and a Ruby user function |
+| Go | `mattn/go-sqlite3` 1.14 (`-tags libsqlite3`) | library | same 10 lines, incl. a Go user function |
+| Rust | `rusqlite` 0.32 | library (or `bundled` with the one file) | same 9 lines, incl. a Rust user function |
+| C# / .NET | `Microsoft.Data.Sqlite` 8.0 + `SQLitePCLRaw.provider.sqlite3` | library | same 9 lines (only the version line differs: it shows HDGL-SQL's) |
+| Java / Kotlin | `sqlite-jdbc` 3.47 (its JNI glue linked to the system library) | library | same 15 lines, incl. `getTables` / `getColumns` / `getPrimaryKeys` / `getImportedKeys` |
+| JavaScript (Node) | `better-sqlite3` 11 (`node-gyp rebuild --sqlite3=dist/amalgamation`) | one file | same 14 lines, incl. a JavaScript user function |
+| JavaScript (browser / Node) | `sql.js` 1.8 (`make sqljs`) | one file, WebAssembly | same 14 lines, incl. `export()` and reopening the bytes |
+| WebAssembly | `hdgl-sqlite3.wasm` (`make wasm`), the C API through `cwrap` | one file | store written and read back in the module's file system |
+
+Platforms:
+
+- **Linux x86-64 ELF** (`make elf`): `hdglsql` and `hdgl_resign` are static (they run on any x86-64 Linux, no libraries needed), plus `libsqlite3.so.0` (with a `libsqlite3.so` link), `libhdglsql.a` and `sqlite3.h`. Built for plain x86-64 (no newer instructions).
+- **Linux arm64 ELF** (`make elf-arm64`): the same set; run under `qemu-aarch64` here, it opened a store written on x86-64 and computed exact integers.
+- **Windows x86-64** (`make windows`, mingw-w64): `hdglsql.exe`, `hdgl_resign.exe`, `sqlite3.dll` exporting the same 287 functions plus the three Windows-only ones (`sqlite3_win32_*`), `sqlite3.def` and `libsqlite3.dll.a`. They need only `KERNEL32.dll` and `msvcrt.dll`. Built and inspected here, but not run (no working Windows emulator in the build machine): try `hdglsql.exe`, or put `sqlite3.dll` in Python's `DLLs` folder.
+- **WebAssembly** (`make wasm`): `hdgl-sqlite3.js` + `hdgl-sqlite3.wasm`, and `hdgl-sqlite3.single.js` with the wasm inside (simplest in Node: `require('./hdgl-sqlite3.single.js')().then(M => ...)`). The database lives in the module's file system (in memory unless you mount one).
+- **sql.js** (`make sqljs SQLJS=<sql.js checkout>`): builds sql.js's own JavaScript API on HDGL-SQL. sql.js treats a database as one file in three places (open from bytes, `export()`, `close()`); `tools/sqljs/build.sh` swaps those three lines for `tools/sqljs/hdgl-pack.js`, which packs the store directory into one byte array (`HDGLSQL1` + the files) and back. An SQLite file image can't be opened this way.
+
+Not ports of this code, and what to do instead:
+
+- **Pure rewrites of SQLite** (`modernc.org/sqlite` in Go, Limbo / Turso in Rust, the official SQLite WASM build) carry their own SQLite engine, rewritten in their language; none of them can load another library. In Go, use `mattn/go-sqlite3` with `-tags libsqlite3` (above). In Rust, use `rusqlite`. In the browser, use `sql.js` on HDGL-SQL or `hdgl-sqlite3.wasm`.
+- **`bun:sqlite`** can load another library only on macOS (`Database.setCustomSQLite`); elsewhere it uses the SQLite built into Bun. Not tried here.
+- **`System.Data.SQLite`** (the older .NET provider) ships its own `SQLite.Interop.dll` with SQLite compiled in; use `Microsoft.Data.Sqlite` with `SQLitePCLRaw.provider.sqlite3` instead, which loads the system library.
 
 Underneath, records are still addressed by phi-tau geometric hash, stored in append-only strand logs, and reachable by key, type, or lattice ancestry through the raw API.
 

@@ -1,4 +1,4 @@
-# HDGL-SQL v0.4 — Strand-Native Persistent Store + SQL layer
+# HDGL-SQL v0.5 — Strand-Native Persistent Store + SQL layer
 #
 # Targets:
 #   make             - build static library (libhdglsql.a)
@@ -25,7 +25,8 @@ HEADERS   = $(INCDIR)/zchg_core.h \
             $(INCDIR)/hdgl_phimix.h \
             $(INCDIR)/hdgl_sql.h \
             $(INCDIR)/zchg_lattice.h \
-            $(INCDIR)/zchg_store.h
+            $(INCDIR)/zchg_store.h \
+            $(INCDIR)/hdgl_port.h
 
 OBJECTS   = $(SOURCES:$(SRCDIR)/%.c=$(OBJDIR)/%.o)
 
@@ -45,7 +46,7 @@ MIGRATE_BIN      = hdgl_from_sqlite
 MIGRATE_BACK_SRC = hdgl_to_sqlite.c
 MIGRATE_BACK_BIN = hdgl_to_sqlite
 
-.PHONY: all shared test test-sql test-seal asm test-asm test-asm-sql test-asm-prep sqlite3 test-sqlite3-py test-sqlite3-c bench-asm bench-sign metal-extract shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
+.PHONY: amalgamation elf elf-arm64 windows wasm sqljs dist all shared test test-sql test-seal asm test-asm test-asm-sql test-asm-prep sqlite3 test-sqlite3-py test-sqlite3-c bench-asm bench-sign metal-extract shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
 
 all: $(OBJDIR) $(LIB_STATIC)
 	@echo "Built: $(LIB_STATIC)"
@@ -194,8 +195,87 @@ resign: tools/hdgl_resign.c all
 clean:
 	@rm -rf $(OBJDIR) $(LIB_STATIC) $(LIB_SHARED) $(TEST_BIN) $(TEST_SRC) \
 	        $(BENCH_BIN) $(BENCH_SQLITE_BIN) $(MIGRATE_BIN) $(MIGRATE_BACK_BIN) \
-	        $(SHELL_BIN) $(RESIGN_BIN) test_sql test_sqlite3_real test_sqlite3_hdgl bench_sql bench_sign bench_asm test_asm test_asm_sql test_asm_prep hdgl_metal_extract $(SQLITE3_DIR)
+	        $(SHELL_BIN) $(RESIGN_BIN) test_sql test_sqlite3_real test_sqlite3_hdgl bench_sql bench_sign bench_asm test_asm test_asm_sql test_asm_prep hdgl_metal_extract $(SQLITE3_DIR) $(DIST)
 	@echo "Cleaned"
+
+# ============================================================================
+# Portable builds: one file (amalgamation), Linux ELF, Windows .exe/.dll, WASM
+# Built for the baseline CPU of each target (no -march=native), from the
+# one-file sqlite3.c, so every target compiles exactly the same code.
+# ============================================================================
+DIST       = dist
+AMAL       = $(DIST)/amalgamation
+PORTFLAGS  = -O2 -std=c11 -Wall -Wextra
+MINGW     ?= x86_64-w64-mingw32-
+ARM64     ?= aarch64-linux-gnu-
+EMCC      ?= emcc
+ALL_SRC    = $(SOURCES) $(SRCDIR)/hdgl_sqlite3.c $(HEADERS) $(INCDIR)/compat/sqlite3.h tools/amalgamate.sh
+
+amalgamation: $(AMAL)/sqlite3.c
+$(AMAL)/sqlite3.c: $(ALL_SRC)
+	@sh tools/amalgamate.sh $(AMAL)
+
+# Linux x86-64 ELF: static shell and re-sign tool, libsqlite3.so.0 drop-in, static library
+elf: $(AMAL)/sqlite3.c tools/hdglsql.c tools/hdgl_resign.c
+	@mkdir -p $(DIST)/linux-x86_64
+	$(CC) $(PORTFLAGS) -march=x86-64 -fPIC -c $(AMAL)/sqlite3.c -o $(DIST)/linux-x86_64/hdgl.o
+	$(CC) $(PORTFLAGS) -march=x86-64 -static -I$(INCDIR) -o $(DIST)/linux-x86_64/hdglsql tools/hdglsql.c $(DIST)/linux-x86_64/hdgl.o -lm -pthread
+	$(CC) $(PORTFLAGS) -march=x86-64 -static -I$(INCDIR) -o $(DIST)/linux-x86_64/hdgl_resign tools/hdgl_resign.c $(DIST)/linux-x86_64/hdgl.o -lm -pthread
+	$(CC) -shared -Wl,-soname,libsqlite3.so.0 -o $(DIST)/linux-x86_64/libsqlite3.so.0 $(DIST)/linux-x86_64/hdgl.o -lm -pthread
+	@ln -sf libsqlite3.so.0 $(DIST)/linux-x86_64/libsqlite3.so
+	ar rcs $(DIST)/linux-x86_64/libhdglsql.a $(DIST)/linux-x86_64/hdgl.o
+	@cp $(AMAL)/sqlite3.h $(DIST)/linux-x86_64/ && rm -f $(DIST)/linux-x86_64/hdgl.o
+	@echo "Built: $(DIST)/linux-x86_64 (hdglsql, hdgl_resign: static ELF; libsqlite3.so.0; libhdglsql.a; sqlite3.h)"
+
+# Linux arm64 ELF (cross gcc: $(ARM64)gcc)
+elf-arm64: $(AMAL)/sqlite3.c tools/hdglsql.c tools/hdgl_resign.c
+	@mkdir -p $(DIST)/linux-arm64
+	$(ARM64)gcc $(PORTFLAGS) -fPIC -c $(AMAL)/sqlite3.c -o $(DIST)/linux-arm64/hdgl.o
+	$(ARM64)gcc $(PORTFLAGS) -static -I$(INCDIR) -o $(DIST)/linux-arm64/hdglsql tools/hdglsql.c $(DIST)/linux-arm64/hdgl.o -lm -pthread
+	$(ARM64)gcc $(PORTFLAGS) -static -I$(INCDIR) -o $(DIST)/linux-arm64/hdgl_resign tools/hdgl_resign.c $(DIST)/linux-arm64/hdgl.o -lm -pthread
+	$(ARM64)gcc -shared -Wl,-soname,libsqlite3.so.0 -o $(DIST)/linux-arm64/libsqlite3.so.0 $(DIST)/linux-arm64/hdgl.o -lm -pthread
+	@ln -sf libsqlite3.so.0 $(DIST)/linux-arm64/libsqlite3.so
+	$(ARM64)ar rcs $(DIST)/linux-arm64/libhdglsql.a $(DIST)/linux-arm64/hdgl.o
+	@cp $(AMAL)/sqlite3.h $(DIST)/linux-arm64/ && rm -f $(DIST)/linux-arm64/hdgl.o
+	@echo "Built: $(DIST)/linux-arm64"
+
+# Windows x86-64 (MinGW-w64): hdglsql.exe, hdgl_resign.exe, sqlite3.dll drop-in
+# (+ import library and .def). Needs only KERNEL32.dll and msvcrt.dll.
+windows: $(AMAL)/sqlite3.c tools/hdglsql.c tools/hdgl_resign.c
+	@mkdir -p $(DIST)/windows-x86_64
+	$(MINGW)gcc $(PORTFLAGS) -D_FILE_OFFSET_BITS=64 -c $(AMAL)/sqlite3.c -o $(DIST)/windows-x86_64/hdgl.o
+	$(MINGW)gcc $(PORTFLAGS) -D_FILE_OFFSET_BITS=64 -static -I$(INCDIR) -o $(DIST)/windows-x86_64/hdglsql.exe tools/hdglsql.c $(DIST)/windows-x86_64/hdgl.o -lm
+	$(MINGW)gcc $(PORTFLAGS) -D_FILE_OFFSET_BITS=64 -static -I$(INCDIR) -o $(DIST)/windows-x86_64/hdgl_resign.exe tools/hdgl_resign.c $(DIST)/windows-x86_64/hdgl.o -lm
+	$(MINGW)gcc -shared -static -o $(DIST)/windows-x86_64/sqlite3.dll $(DIST)/windows-x86_64/hdgl.o -lm \
+	    -Wl,--out-implib,$(DIST)/windows-x86_64/libsqlite3.dll.a -Wl,--output-def,$(DIST)/windows-x86_64/sqlite3.def
+	$(MINGW)strip $(DIST)/windows-x86_64/*.exe $(DIST)/windows-x86_64/sqlite3.dll
+	@cp $(AMAL)/sqlite3.h $(DIST)/windows-x86_64/ && rm -f $(DIST)/windows-x86_64/hdgl.o
+	@echo "Built: $(DIST)/windows-x86_64 (hdglsql.exe, hdgl_resign.exe, sqlite3.dll, libsqlite3.dll.a, sqlite3.def, sqlite3.h)"
+
+# WebAssembly (Emscripten): the sqlite3 C API as a .wasm module plus its JS loader;
+# the database lives in the module's file system (MEMFS by default).
+WASM_EXPORTS = $(shell sh tools/wasm_exports.sh $(INCDIR)/compat/sqlite3.h)
+wasm: $(AMAL)/sqlite3.c
+	@mkdir -p $(DIST)/wasm
+	$(EMCC) -O2 -std=c11 -DSQLITE_ENABLE_NORMALIZE $(AMAL)/sqlite3.c -o $(DIST)/wasm/hdgl-sqlite3.js \
+	    -s MODULARIZE=1 -s EXPORT_NAME=HDGLSQL -s ALLOW_MEMORY_GROWTH=1 -s FORCE_FILESYSTEM=1 \
+	    -s EXPORTED_FUNCTIONS='[$(WASM_EXPORTS)]' \
+	    -s EXPORTED_RUNTIME_METHODS='["ccall","cwrap","UTF8ToString","stringToUTF8","lengthBytesUTF8","getValue","setValue","FS","addFunction","removeFunction"]' \
+	    -s ALLOW_TABLE_GROWTH=1
+	$(EMCC) -O2 -std=c11 -DSQLITE_ENABLE_NORMALIZE $(AMAL)/sqlite3.c -o $(DIST)/wasm/hdgl-sqlite3.single.js \
+	    -s MODULARIZE=1 -s EXPORT_NAME=HDGLSQL -s ALLOW_MEMORY_GROWTH=1 -s FORCE_FILESYSTEM=1 -s SINGLE_FILE=1 \
+	    -s EXPORTED_FUNCTIONS='[$(WASM_EXPORTS)]' \
+	    -s EXPORTED_RUNTIME_METHODS='["ccall","cwrap","UTF8ToString","stringToUTF8","lengthBytesUTF8","getValue","setValue","FS","addFunction","removeFunction"]' \
+	    -s ALLOW_TABLE_GROWTH=1
+	@cp $(AMAL)/sqlite3.h $(DIST)/wasm/
+	@echo "Built: $(DIST)/wasm/hdgl-sqlite3.js + hdgl-sqlite3.wasm, hdgl-sqlite3.single.js (wasm inside)"
+
+# sql.js on HDGL-SQL: make sqljs SQLJS=<sql.js checkout>  ->  dist/sqljs/sql-wasm.js + .wasm
+sqljs: $(AMAL)/sqlite3.c
+	@test -n "$(SQLJS)" || { echo "usage: make sqljs SQLJS=<path to a sql.js checkout>"; exit 1; }
+	EMCC=$(EMCC) sh tools/sqljs/build.sh $(SQLJS) $(DIST)/sqljs
+
+dist: amalgamation elf windows
 
 # ============================================================================
 # Benchmark — direct library throughput, no HTTP

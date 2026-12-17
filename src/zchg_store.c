@@ -25,9 +25,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/uio.h>
 #include <time.h>
-#include <unistd.h>
+#include "hdgl_port.h"
 
 int zchg_store_quiet = 0;   /* 1: no boot summary (libraries set it) */
 
@@ -946,7 +945,7 @@ int zchg_store_open_ex(zchg_store_t *store,
     for (uint32_t s = 0; s < strand_count; s++) {
         char path[768];
         _strand_path(path, sizeof(path), store_dir, s);
-        int fd = open(path, O_RDWR | O_CREAT, 0644);
+        int fd = open(path, O_RDWR | O_CREAT | HDGL_O_BINARY, 0644);
         if (fd < 0) {
             fprintf(stderr, "[HDGL-sql] Cannot open strand file %s: %s\n",
                     path, strerror(errno));
@@ -966,7 +965,7 @@ int zchg_store_open_ex(zchg_store_t *store,
         if (!se->st || !se->vlen) goto fail;
         char path[768];
         snprintf(path, sizeof path, "%s/signs.hdgl", store_dir);
-        se->fd = open(path, O_RDWR | O_CREAT, 0644);
+        se->fd = open(path, O_RDWR | O_CREAT | HDGL_O_BINARY, 0644);
         if (se->fd < 0) {
             fprintf(stderr, "[HDGL-sql] Cannot open sign file %s: %s\n", path, strerror(errno));
             goto fail;

@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include "hdgl_port.h"
 
 /* the v0.3 compact frame header (version byte 4, no signature field) */
 typedef struct __attribute__((packed)) {

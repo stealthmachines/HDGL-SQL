@@ -1,5 +1,5 @@
 /*
- * hdgl_sql.h  —  HDGL-SQL v0.4: a SQLite-style front end on the strand store
+ * hdgl_sql.h  —  HDGL-SQL v0.5: a SQLite-style front end on the strand store
  *
  * What it is
  * ──────────
@@ -116,6 +116,9 @@ int  hdgl_step(hdgl_stmt *st);                 /* HDGL_ROW, HDGL_DONE or HDGL_ER
 int  hdgl_reset(hdgl_stmt *st);                /* bindings stay */
 int  hdgl_column_count(hdgl_stmt *st);         /* also before the first step */
 const char *hdgl_column_name(hdgl_stmt *st, int i);
+const char *hdgl_column_decltype(hdgl_stmt *st, int i);   /* declared type of the column it comes from, else NULL */
+const char *hdgl_column_table(hdgl_stmt *st, int i);      /* table it comes from, else NULL */
+const char *hdgl_column_origin(hdgl_stmt *st, int i);     /* column it comes from, else NULL */
 int  hdgl_column_type(hdgl_stmt *st, int i);
 long long hdgl_column_int(hdgl_stmt *st, int i);
 double hdgl_column_double(hdgl_stmt *st, int i);
@@ -128,6 +131,30 @@ int  hdgl_in_batch(hdgl_db *db);               /* inside BEGIN ... COMMIT */
 int  hdgl_stmt_readonly(hdgl_stmt *st);
 const char *hdgl_stmt_sql(hdgl_stmt *st);
 hdgl_db *hdgl_stmt_db(hdgl_stmt *st);
+
+/* Scalar functions of your own, called from SQL by name (C build). argv
+ * holds the arguments (text as given, NUL-terminated; integers past 64 bits
+ * come as their exact digits, type HDGL_TEXT). Set *out; out->s must stay
+ * valid until the function returns (it is copied). Return HDGL_OK, or
+ * HDGL_ERROR with *err a malloc'd message. nargs -1 takes any count; a name
+ * may be registered once per argument count. fn NULL removes it. Your
+ * functions are looked up before the built-in ones. */
+typedef struct { int type; long long i; double r; const char *s; int n; } hdgl_value;
+typedef int (*hdgl_func)(void *user, int argc, const hdgl_value *argv, hdgl_value *out, char **err);
+int  hdgl_create_function(hdgl_db *db, const char *name, int nargs, void *user, hdgl_func fn);
+
+/* Table descriptions (for PRAGMA table_info and the sqlite3 metadata calls).
+ * hdgl_table_name: the i-th declared table, NULL past the end.
+ * hdgl_table_column: column i of table; 1 = filled, 0 = past the last column,
+ * -1 = no such table. dflt gets the default as SQL text ("" when none,
+ * *has_dflt 0); ref gets the REFERENCES table or NULL. */
+const char *hdgl_table_name(hdgl_db *db, int i);
+int  hdgl_table_column(hdgl_db *db, const char *table, int i, const char **name, const char **type,
+                       int *notnull, int *pk, char *dflt, size_t dlen, int *has_dflt, const char **ref);
+void hdgl_set_last_rowid(hdgl_db *db, long long v);
+/* on: a FROM name that is no declared table and has no stored rows fails with
+ * "no such table" (as sqlite3 does). Off (default): it reads as an empty record type. */
+void hdgl_set_strict_tables(hdgl_db *db, int on);
 
 /* Rows written by the last INSERT/UPDATE/DELETE. */
 int  hdgl_changes(hdgl_db *db);

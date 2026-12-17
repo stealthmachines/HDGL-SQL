@@ -1,0 +1,6 @@
+[package]
+name = "brs"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+rusqlite = { version = "0.32", features = ["functions", "column_decltype"] }

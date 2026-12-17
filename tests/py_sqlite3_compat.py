@@ -115,7 +115,7 @@ mem.execute("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT)")
 mem.execute("INSERT INTO t VALUES (1, 'm')")
 show(":memory:", mem.execute("SELECT * FROM t").fetchall())
 mem.close()
-for p in (path,):
+for p in (() if os.environ.get("HDGL_KEEP") else (path,)):
     if os.path.isdir(p): shutil.rmtree(p)
     elif os.path.exists(p): os.remove(p)
 print("done")
