@@ -102,7 +102,10 @@ void hdgl_finalize(hdgl_stmt *st);
 /* Step API, the sqlite3 shape (for bindings): the first hdgl_step runs the
  * statement and keeps its rows; each step then moves one row. A step after
  * HDGL_DONE runs the statement again. Values stay valid until the next reset.
- * Column types as sqlite3's: 1 integer, 2 float, 3 text, 5 NULL. */
+ * Column types as sqlite3's: 1 integer, 2 float, 3 text, 5 NULL. An integer
+ * past 64 bits (SQL integers are exact up to |v| < 2^4095) reports 3 and its
+ * exact digits from hdgl_column_text; hdgl_column_int holds it at the end of
+ * the 64-bit range, hdgl_column_double gives the nearest double. */
 #define HDGL_ROW     100
 #define HDGL_DONE    101
 #define HDGL_INTEGER 1

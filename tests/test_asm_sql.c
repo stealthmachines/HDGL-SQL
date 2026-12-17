@@ -88,13 +88,29 @@ static const char *TN[4] = { "users", "posts", "kv", "log" };
 static const char *COLS[4][3] = { { "id", "name", "age" }, { "pid", "uid", "body" }, { "k", "v", "n" }, { "msg", "n", NULL } };
 static const int NC[4] = { 3, 3, 3, 2 };
 static const int ISINT[4][3] = { { 1, 0, 1 }, { 1, 1, 0 }, { 0, 0, 1 }, { 0, 1, 0 } };
-static const char *TXT[] = { "'ann'", "'bob'", "'it''s'", "''", "'x y z'", "'Zed'", "'5'", "'a|b'", "'07'", "'-3'" };
+static const char *TXT[] = { "'ann'", "'bob'", "'it''s'", "''", "'x y z'", "'Zed'", "'5'", "'a|b'", "'07'", "'-3'",
+    "'18446744073709551616'", "'-000123456789012345678901234567890'", "'99999999999999999999'" };
+
+/* integers past 64 bits: kept exact (C: limbs, asm: the digits), the same bytes in the rows */
+static char D1232[1240], D1233[1240], DOVER[1240], D300[320];
+static const char *BIGI[] = { "9223372036854775807", "-9223372036854775808", "9223372036854775808", "-9223372036854775809",
+    "18446744073709551616", "00000000000000000000000000012", "-0000000000000000000000340282366920938463463374607431768211456",
+    "1234567890123456789", D300, D1232, D1233, DOVER, "-0000000000000000000000000000" };
+#define NBIGI 13
+static void big_init(void) {
+    for (int i = 0; i < 1232; i++) D1232[i] = (char)('0' + (i * 7 + 3) % 10);
+    D1232[0] = '8';
+    D1233[0] = '1'; for (int i = 1; i < 1233; i++) D1233[i] = '0';      /* 10^1232 < 2^4095 */
+    for (int i = 0; i < 1233; i++) DOVER[i] = '9';                      /* past 2^4095: refused / kept as text */
+    D300[0] = '-'; for (int i = 1; i < 301; i++) D300[i] = (char)('1' + (i * 3) % 9);
+}
 
 static void lit(buf *b, int isint, int nullable) {
     char t[64]; unsigned r = rnd() % 20;
     if (nullable && r == 0) { bput(b, "NULL", 4); return; }
-    if (isint) { int v = (int)(rnd() % 12) - (r == 1 ? 20 : 0); snprintf(t, sizeof t, "%d", v); bput(b, t, strlen(t)); }
-    else { const char *s = TXT[rnd() % 10]; bput(b, s, strlen(s)); }
+    if (isint && (r == 2 || r == 3)) { const char *s = BIGI[rnd() % NBIGI]; bput(b, s, strlen(s)); }
+    else if (isint) { int v = (int)(rnd() % 12) - (r == 1 ? 20 : 0); snprintf(t, sizeof t, "%d", v); bput(b, t, strlen(t)); }
+    else { const char *s = TXT[rnd() % 13]; bput(b, s, strlen(s)); }
 }
 static void gen(buf *b) {
     int t = (int)(rnd() % 4);
@@ -211,6 +227,7 @@ int main(int argc, char **argv) {
     int same_files = 0, seeds_run = 0;
     for (int seed = getenv("SEED") ? atoi(getenv("SEED")) : 1; seed <= seeds; seed++) {
         rs = (unsigned long)seed * 2654435761UL;
+        big_init();
         uint32_t strands = (seed % 3 == 0) ? 16 : 8;
         wipe(DC); wipe(DA);
         hz_clock_ms = fixed_ms;

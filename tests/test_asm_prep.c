@@ -84,19 +84,37 @@ static const char *TN[4] = { "users", "posts", "kv", "log" };
 static const char *COLS[4][3] = { { "id", "name", "age" }, { "pid", "uid", "body" }, { "k", "v", "n" }, { "msg", "n", NULL } };
 static const int NC[4] = { 3, 3, 3, 2 };
 static const int ISINT[4][3] = { { 1, 0, 1 }, { 1, 1, 0 }, { 0, 0, 1 }, { 0, 1, 0 } };
-static const char *TXT[] = { "'ann'", "'bob'", "'it''s'", "''", "'x y z'", "'t\tb\x01\n'", "'5'", "'a|b'", "'07'", "'-3'" };
+static const char *TXT[] = { "'ann'", "'bob'", "'it''s'", "''", "'x y z'", "'t\tb\x01\n'", "'5'", "'a|b'", "'07'", "'-3'",
+    "'18446744073709551616'", "'-000123456789012345678901234567890'", "'99999999999999999999'" };
+
+/* integers past 64 bits: kept exact (C: limbs, asm: the digits), the same bytes in the rows */
+static char D1232[1240], D1233[1240], DOVER[1240], D300[320];
+static const char *BIGI[] = { "9223372036854775807", "-9223372036854775808", "9223372036854775808", "-9223372036854775809",
+    "18446744073709551616", "00000000000000000000000000012", "-0000000000000000000000340282366920938463463374607431768211456",
+    "1234567890123456789", D300, D1232, D1233, DOVER, "-0000000000000000000000000000" };
+#define NBIGI 13
+static void big_init(void) {
+    for (int i = 0; i < 1232; i++) D1232[i] = (char)('0' + (i * 7 + 3) % 10);
+    D1232[0] = '8';
+    D1233[0] = '1'; for (int i = 1; i < 1233; i++) D1233[i] = '0';      /* 10^1232 < 2^4095 */
+    for (int i = 0; i < 1233; i++) DOVER[i] = '9';                      /* past 2^4095: refused / kept as text */
+    D300[0] = '-'; for (int i = 1; i < 301; i++) D300[i] = (char)('1' + (i * 3) % 9);
+}
 
 /* a value: written in the SQL, or a '?' with the value bound later */
-typedef struct { int kind; long long i; char t[32]; } par;   /* kind 0 null, 1 int, 2 text */
+typedef struct { int kind; long long i; char t[1300]; } par;   /* kind 0 null, 1 int, 2 text */
 static par P[64]; static int np;
 static void lit(buf *b, int isint, int nullable) {
     char t[64]; unsigned r = rnd() % 20;
     int asp = np < 64 && rnd() % 3 != 0;
     if (nullable && r == 0) { if (asp) { P[np++].kind = 0; bput(b, "?", 1); } else bput(b, "NULL", 4); return; }
+    if (isint && (r == 2 || r == 3)) { const char *s = BIGI[rnd() % NBIGI];    /* bound as text: the INTEGER column takes it */
+        if (asp) { snprintf(P[np].t, sizeof P[np].t, "%s", s); P[np++].kind = 2; bput(b, "?", 1); return; }
+        bput(b, s, strlen(s)); return; }
     if (isint) { int v = (int)(rnd() % 12) - (r == 1 ? 20 : 0);
         if (asp) { P[np].kind = 1; P[np++].i = v; bput(b, "?", 1); return; }
         snprintf(t, sizeof t, "%d", v); bput(b, t, strlen(t)); }
-    else { const char *s = TXT[rnd() % 10];
+    else { const char *s = TXT[rnd() % 13];
         if (asp) { /* the text without its quotes, '' made ' */
             size_t n = 0; for (const char *p = s + 1; p[1]; p++) { P[np].t[n++] = *p; if (*p == '\'' && p[1] == '\'') p++; }
             P[np].t[n] = 0; P[np++].kind = 2; bput(b, "?", 1); return; }
@@ -172,7 +190,8 @@ static int a_rows(void *st, buf *o, int seed, const char *q) {
             if (i) bput(o, "|", 1);
             if (!t) { CHECK(ty == 5, "seed %d [%s]: NULL text but type %d", seed, q, ty); bput(o, "\x01", 1); continue; }
             CHECK(len == strlen(t), "seed %d [%s]: column %d length", seed, q, i);
-            if (ty == 1) CHECK(hz_column_int(st, i) == atoll(t), "seed %d [%s]: column_int %lld vs %s", seed, q, hz_column_int(st, i), t);
+            if (ty == 1) { char dg[24]; snprintf(dg, sizeof dg, "%lld", hz_column_int(st, i));
+                CHECK(!strcmp(dg, t), "seed %d [%s]: column_int %s vs %s", seed, q, dg, t); }
             bput(o, t, len);
         }
         bput(o, "\n", 1);
@@ -334,6 +353,7 @@ int main(int argc, char **argv) {
     directed();
     for (int seed = getenv("SEED") ? atoi(getenv("SEED")) : 1; seed <= seeds; seed++) {
         rs = (unsigned long)seed * 2654435761UL + 17;
+        big_init();
         uint32_t strands = (seed % 3 == 0) ? 16 : 8;
         wipe(DC); wipe(DA);
         hz_clock_ms = fixed_ms;

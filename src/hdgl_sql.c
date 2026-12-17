@@ -85,7 +85,7 @@ static char *xstrdup(const char *s) { size_t n = strlen(s); char *p = (char *)ma
  * Values
  * ============================================================================ */
 
-enum { T_NULL, T_INT, T_REAL, T_TEXT };
+enum { T_NULL, T_INT, T_REAL, T_TEXT, T_BIG };
 typedef struct val_ { int t; union { long long i; double r; size_t n; }; const char *s; } val;
 
 static val v_null(void) { val v; memset(&v, 0, sizeof v); return v; }
@@ -93,24 +93,311 @@ static val v_int(long long i) { val v = v_null(); v.t = T_INT; v.i = i; return v
 static val v_real(double r) { val v = v_null(); v.t = T_REAL; v.r = r; return v; }
 static val v_text(const char *s, size_t n) { val v = v_null(); v.t = T_TEXT; v.s = s; v.n = n; return v; }
 
-/* Does the whole text read as a number? 1 = int, 2 = real, 0 = no */
+
+/* ============================================================================
+ * Exact integers past 64 bits
+ *
+ * An integer stays a plain 64-bit T_INT while it fits. When a carry leaves
+ * the 64 bits, the value widens to T_BIG: two's complement 64-bit limbs,
+ * least significant first, the fewest limbs that hold it (s = the limb
+ * bytes, n = 8 x limbs; they are read with memcpy, so they can sit at any
+ * byte). The exact range is |v| < 2^4095 (64 limbs); past that an operation
+ * is an error ("integer overflow"), never a silent wrap.
+ *
+ * Nothing converts on the way: adds and subtracts are add-with-carry chains,
+ * multiply is shift-and-add, divide is shift-and-subtract. A value turns into
+ * decimal only when it is shown or written to a row (double dabble: shifts
+ * and adds), and into a float only when a REAL is asked for (AVG, TOTAL, a
+ * REAL operand or column).
+ * ============================================================================ */
+
+#define BW   66                 /* working limbs: room for one carry past 4096 bits */
+#define BLIM 64                 /* stored limbs at most */
+#define BDIG 1240               /* decimal text of any stored value fits */
+
+/* A working number is BW limbs, sign-extended all the way up; the loops run
+ * only over the limbs in use (n) and fill the rest with the sign. */
+static uint64_t sgn_of(uint64_t top) { return (top >> 63) ? ~0ULL : 0; }
+static int bw_neg_p(const uint64_t *x) { return (int)(x[BW - 1] >> 63); }
+static void bw_fill(uint64_t *x, int n) { uint64_t f = sgn_of(x[n - 1]); for (int i = n; i < BW; i++) x[i] = f; }
+static void bw_i64(uint64_t *x, long long v) { x[0] = (uint64_t)v; bw_fill(x, 1); }
+/* T_INT or T_BIG into a working number -> the limbs in use */
+static int bw_load(uint64_t *x, val v) {
+    if (v.t != T_BIG) { bw_i64(x, v.i); return 1; }
+    int nl = (int)(v.n / 8);
+    memcpy(x, v.s, v.n);
+    bw_fill(x, nl);
+    return nl;
+}
+/* r = a + b + cin over the first n limbs, -> carry out */
+static unsigned bw_adc(uint64_t *r, const uint64_t *a, const uint64_t *b, int n, unsigned c) {
+    for (int i = 0; i < n; i++) {
+        uint64_t s = a[i] + c;
+        unsigned c1 = s < c;
+        s += b[i];
+        c = c1 | (s < b[i]);
+        r[i] = s;
+    }
+    return c;
+}
+static int bw_room(int na, int nb) { int n = (na > nb ? na : nb) + 1; return n > BW ? BW : n; }
+static int bw_add(uint64_t *r, const uint64_t *a, const uint64_t *b, int n) { bw_adc(r, a, b, n, 0); bw_fill(r, n); return n; }
+static int bw_sub(uint64_t *r, const uint64_t *a, const uint64_t *b, int n) {
+    uint64_t nb[BW];
+    for (int i = 0; i < n; i++) nb[i] = ~b[i];
+    bw_adc(r, a, nb, n, 1); bw_fill(r, n);
+    return n;
+}
+static void bw_negate_n(uint64_t *x, int n) {   /* over n limbs; the caller fills */
+    unsigned c = 1;
+    for (int i = 0; i < n; i++) { uint64_t s = ~x[i] + c; c = c && s == 0; x[i] = s; }
+}
+static void bw_negate(uint64_t *x) { bw_negate_n(x, BW); }
+static int bw_cmp(const uint64_t *a, const uint64_t *b, int n) {
+    int na = bw_neg_p(a), nb = bw_neg_p(b);
+    if (na != nb) return na ? -1 : 1;
+    for (int i = n - 1; i >= 0; i--) if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    return 0;
+}
+/* bit length of a magnitude in its first n limbs */
+static int bw_bits(const uint64_t *x, int n) {
+    for (int i = n - 1; i >= 0; i--) if (x[i]) return i * 64 + 64 - __builtin_clzll(x[i]);
+    return 0;
+}
+/* limbs that hold x (sign included), looking down from limb n; 1 = it fits in 64 bits */
+static int bw_len(const uint64_t *x, int n) {
+    uint64_t f = sgn_of(x[BW - 1]);
+    while (n > 1 && x[n - 1] == f && (x[n - 2] >> 63) == (f & 1)) n--;
+    return n;
+}
+/* the stored range: |x| < 2^4095 */
+static int bw_in_range(const uint64_t *x, int n) {
+    int nl = bw_len(x, n);
+    if (nl < BLIM) return 1;
+    if (nl > BLIM) return 0;
+    if (x[BLIM - 1] != 0x8000000000000000ULL) return 1;
+    for (int i = 0; i < BLIM - 1; i++) if (x[i]) return 1;
+    return 0;                                   /* exactly -2^4095 */
+}
+/* a working number as a value: T_INT when it fits, else T_BIG in the arena;
+ * *ovf set (and NULL returned) past the range */
+static val bw_val(arena *a, const uint64_t *x, int n, int *ovf) {
+    int nl = bw_len(x, n);
+    if (nl == 1) return v_int((long long)x[0]);
+    if (!bw_in_range(x, nl)) { *ovf = 1; return v_null(); }
+    char *p = (char *)ar_alloc(a, (size_t)nl * 8 + 1);
+    memcpy(p, x, (size_t)nl * 8); p[nl * 8] = '\0';
+    val v = v_null(); v.t = T_BIG; v.s = p; v.n = (size_t)nl * 8;
+    return v;
+}
+/* |x| from its first n limbs (n limbs hold the magnitude), zero above */
+static void bw_abs(uint64_t *m, const uint64_t *x, int n) {
+    memcpy(m, x, sizeof(uint64_t) * (size_t)n);
+    if (bw_neg_p(x)) bw_negate_n(m, n);
+    memset(m + n, 0, sizeof(uint64_t) * (size_t)(BW - n));
+}
+
+/* r = a * b by shift-and-add on the magnitudes (no multiply instruction);
+ * -1 when the product is past the range. -> the limbs in use */
+static int bw_mul(uint64_t *r, const uint64_t *a, int na, const uint64_t *b, int nb) {
+    uint64_t A[BW], B[BW];
+    bw_abs(A, a, na); bw_abs(B, b, nb);
+    int la = bw_bits(A, na), lb = bw_bits(B, nb);
+    memset(r, 0, sizeof(uint64_t) * BW);
+    if (!la || !lb) return 1;
+    if (la + lb > 4097) return -1;              /* product >= 2^(la+lb-2) >= 2^4095 */
+    const uint64_t *L = A, *S = B;              /* add the longer one, walk the bits of the shorter */
+    if (lb > la) { L = B; S = A; int t = la; la = lb; lb = t; }
+    int n = (la + lb + 63) / 64 + 1;            /* the product's limbs, one spare */
+    if (n > BW) n = BW;
+    for (int i = lb - 1; i >= 0; i--) {         /* from the top bit: double, then add */
+        bw_adc(r, r, r, n, 0);
+        if ((S[i / 64] >> (i % 64)) & 1) bw_adc(r, r, L, n, 0);
+    }
+    if (bw_neg_p(a) != bw_neg_p(b)) { bw_negate_n(r, n); bw_fill(r, n); }
+    return n;
+}
+/* q = a / b, m = a % b (b != 0): truncated toward zero, the remainder takes
+ * the dividend's sign (as C and SQLite do); shift-and-subtract */
+static void bw_divmod(uint64_t *q, uint64_t *m, const uint64_t *a, int na, const uint64_t *b, int nb) {
+    uint64_t A[BW], B[BW], R[BW], nbv[BW];
+    bw_abs(A, a, na); bw_abs(B, b, nb);
+    memset(q, 0, sizeof(uint64_t) * BW); memset(R, 0, sizeof R);
+    int la = bw_bits(A, na), lb = bw_bits(B, nb);
+    int n = (lb + 63) / 64 + 1;                 /* the remainder stays below 2B */
+    if (n > BW) n = BW;
+    for (int i = 0; i < n; i++) nbv[i] = ~B[i];
+    for (int i = la - 1; i >= 0; i--) {
+        bw_adc(R, R, R, n, (unsigned)((A[i / 64] >> (i % 64)) & 1));
+        uint64_t t[BW];
+        if (bw_adc(t, R, nbv, n, 1)) {          /* no borrow: R >= B */
+            memcpy(R, t, sizeof(uint64_t) * (size_t)n);
+            q[i / 64] |= 1ULL << (i % 64);
+        }
+    }
+    for (int i = n; i < BW; i++) R[i] = 0;
+    memcpy(m, R, sizeof R);
+    if (bw_neg_p(a) != bw_neg_p(b)) bw_negate(q);
+    if (bw_neg_p(a)) bw_negate(m);
+}
+/* decimal digits (an optional sign first, then digits only) into a working
+ * number: x*10 + d as (x<<3) + (x<<1) + d. -1 past the range. */
+static int bw_from_dec(uint64_t *x, const char *s, size_t n) {
+    int neg = 0;
+    if (n && (*s == '-' || *s == '+')) { neg = *s == '-'; s++; n--; }
+    while (n && *s == '0') { s++; n--; }
+    memset(x, 0, sizeof(uint64_t) * BW);
+    if (n > 1233) return -1;
+    int used = 1;
+    for (size_t k = 0; k < n; k++) {
+        uint64_t t2[BW], t8[BW];
+        int u = used + 1; if (u > BW) u = BW;
+        bw_adc(t2, x, x, u, 0);                 /* 2x */
+        bw_adc(t8, t2, t2, u, 0);               /* 4x */
+        bw_adc(t8, t8, t8, u, 0);               /* 8x */
+        unsigned c = bw_adc(x, t8, t2, u, 0);
+        (void)c;
+        uint64_t d = (uint64_t)(s[k] - '0');    /* + d, the carry rippling up */
+        for (int i = 0; i < u && d; i++) { x[i] += d; d = x[i] < d; }
+        if (x[used] && used < BW - 1) used++;
+    }
+    if (neg) bw_negate(x);
+    return bw_in_range(x, BW) ? 0 : -1;
+}
+/* a working number as decimal text (double dabble: shift the binary in from
+ * the top, add 3 to every BCD digit >= 5 before each shift). out >= BDIG. */
+static size_t bw_to_dec(const uint64_t *x, int n, char *out) {
+    uint64_t M[BW];
+    bw_abs(M, x, n);
+    int nb = bw_bits(M, n);
+    size_t k = 0;
+    if (bw_neg_p(x)) out[k++] = '-';
+    if (!nb) { out[k++] = '0'; out[k] = '\0'; return k; }
+    uint64_t bcd[80];                           /* 16 digits a word, 1280 digits */
+    int used = 1;
+    memset(bcd, 0, sizeof bcd);
+    for (int i = nb - 1; i >= 0; i--) {
+        uint64_t cin = (M[i / 64] >> (i % 64)) & 1;
+        for (int w = 0; w < used; w++) {
+            uint64_t v = bcd[w];
+            uint64_t ge5 = (v + 0x3333333333333333ULL) & 0x8888888888888888ULL;  /* nibble + 3 >= 8 */
+            v += (ge5 >> 2) | (ge5 >> 3);                                       /* + 3 there */
+            uint64_t co = v >> 63;
+            bcd[w] = (v << 1) | cin;
+            cin = co;
+        }
+        if (cin) bcd[used++] = cin;
+    }
+    int w = used - 1, nib = 15;
+    while (nib > 0 && !((bcd[w] >> (nib * 4)) & 15)) nib--;
+    for (; w >= 0; w--, nib = 15)
+        for (; nib >= 0; nib--) out[k++] = (char)('0' + ((bcd[w] >> (nib * 4)) & 15));
+    out[k] = '\0';
+    return k;
+}
+/* to the nearest double (ties to even), only when a REAL is asked for */
+static double bw_to_double(const uint64_t *x, int n) {
+    uint64_t M[BW];
+    bw_abs(M, x, n);
+    int nb = bw_bits(M, n);
+    double d;
+    if (nb <= 64) d = (double)M[0];
+    else {
+        int sh = nb - 64;                       /* the top 64 bits, the rest folded into a sticky bit */
+        uint64_t u = M[sh / 64] >> (sh % 64);
+        if (sh % 64) u |= M[sh / 64 + 1] << (64 - sh % 64);
+        int sticky = (M[sh / 64] & ((1ULL << (sh % 64)) - 1)) != 0;
+        for (int i = 0; i < sh / 64 && !sticky; i++) if (M[i]) sticky = 1;
+        d = ldexp((double)(u | (uint64_t)sticky), sh);
+    }
+    return bw_neg_p(x) ? -d : d;
+}
+/* a finite double's integer part (toward zero) into a working number; -1 past the range */
+static int bw_from_double(uint64_t *x, double d) {
+    if (!isfinite(d)) return -1;
+    d = trunc(d);
+    if (fabs(d) < 9223372036854775808.0) { bw_i64(x, (long long)d); return 0; }
+    int e; double m = frexp(fabs(d), &e);      /* |d| = m * 2^e, e > 63 */
+    if (e > 4095) return -1;
+    uint64_t u = (uint64_t)ldexp(m, 64);        /* exact: 53 bits */
+    memset(x, 0, sizeof(uint64_t) * BW);
+    int sh = e - 64;
+    x[sh / 64] = u << (sh % 64);
+    if (sh % 64) x[sh / 64 + 1] = u >> (64 - sh % 64);
+    if (d < 0) bw_negate(x);
+    return bw_in_range(x, BW) ? 0 : -1;
+}
+static double big_num(val v) { uint64_t x[BW]; int n = bw_load(x, v); return bw_to_double(x, n); }
+static int v_isint(val v) { return v.t == T_INT || v.t == T_BIG; }
+
+/* Does the whole text read as a number? 1 = a 64-bit integer, 2 = real,
+ * 3 = an integer past 64 bits inside the exact range (*od = its nearest
+ * double; text_big gives the limbs), 0 = no */
 static int text_num(const char *s, size_t n, long long *oi, double *od) {
-    char buf[64];
     while (n && isspace((unsigned char)*s)) { s++; n--; }
     while (n && isspace((unsigned char)s[n - 1])) n--;
-    if (n == 0 || n >= sizeof buf) return 0;
+    if (n == 0) return 0;
+    size_t k = (*s == '-' || *s == '+') ? 1 : 0;
+    if (k < n) {
+        size_t j = k;
+        while (j < n && (unsigned)(s[j] - '0') < 10) j++;
+        if (j == n) {                                   /* digits only: an integer */
+            int neg = *s == '-';
+            while (k < n - 1 && s[k] == '0') k++;
+            if (n - k <= 19) {
+                unsigned long long u = 0;
+                for (size_t q = k; q < n; q++) u = (u << 3) + (u << 1) + (unsigned)(s[q] - '0');
+                if (u <= (neg ? 9223372036854775808ULL : 9223372036854775807ULL)) {
+                    long long i = neg ? (long long)(0ULL - u) : (long long)u;
+                    *oi = i; *od = (double)i; return 1;
+                }
+            }
+            uint64_t x[BW];
+            if (bw_from_dec(x, s, n)) return 0;         /* past 4096 bits: not a number held here */
+            *oi = 0; *od = bw_to_double(x, BW); return 3;
+        }
+    }
+    char buf[64];
+    if (n >= sizeof buf) return 0;
     memcpy(buf, s, n); buf[n] = '\0';
     char *e;
-    int isint = 1;
-    for (size_t k = 0; k < n; k++)
-        if (!(isdigit((unsigned char)buf[k]) || (k == 0 && (buf[k] == '-' || buf[k] == '+')))) isint = 0;
-    if (isint) {
-        long long i = strtoll(buf, &e, 10);
-        if (*e == '\0' && e != buf) { *oi = i; *od = (double)i; return 1; }
-    }
     double d = strtod(buf, &e);
     if (*e == '\0' && e != buf && isfinite(d)) { *od = d; *oi = (long long)d; return 2; }
     return 0;
+}
+/* the limbs of a text text_num called 3 */
+static void text_big(const char *s, size_t n, uint64_t *x) {
+    while (n && isspace((unsigned char)*s)) { s++; n--; }
+    while (n && isspace((unsigned char)s[n - 1])) n--;
+    bw_from_dec(x, s, n);
+}
+static val text_bigval(arena *a, const char *s, size_t n) { uint64_t x[BW]; int o = 0; text_big(s, n, x); return bw_val(a, x, BW, &o); }
+/* a T_BIG that reads a caller's buffer (BLIM*8 bytes): for keys and compares */
+static val big_view(const uint64_t *x, char *buf) {
+    int nl = bw_len(x, BW);
+    if (nl == 1) return v_int((long long)x[0]);
+    memcpy(buf, x, (size_t)nl * 8);
+    val v = v_null(); v.t = T_BIG; v.s = buf; v.n = (size_t)nl * 8;
+    return v;
+}
+static int big_neg_p(val v) { return ((const signed char *)v.s)[v.n - 1] < 0; }
+static val v_negate(arena *a, val v) {
+    if (v.t == T_INT && v.i != (-9223372036854775807LL - 1)) return v_int(-v.i);
+    uint64_t x[BW]; int o = 0;
+    int n = bw_load(x, v) + 1;                          /* -x can need one limb more */
+    if (n > BW) n = BW;
+    bw_negate_n(x, n); bw_fill(x, n);
+    return bw_val(a, x, n, &o);                         /* the range is symmetric: never past it */
+}
+/* exact order of an integer past 64 bits and a double */
+static int big_real_cmp(val b, double r) {
+    if (isnan(r)) return 0;
+    double x = big_num(b);
+    if (x != r) return x < r ? -1 : 1;
+    uint64_t A[BW], R[BW];
+    bw_load(A, b);
+    if (bw_from_double(R, r)) return r > 0 ? -1 : 1;    /* r is past the range */
+    return bw_cmp(A, R, BW);
 }
 
 static double v_num(val v) {
@@ -118,14 +405,16 @@ static double v_num(val v) {
     switch (v.t) {
     case T_INT: return (double)v.i;
     case T_REAL: return v.r;
+    case T_BIG: return big_num(v);
     case T_TEXT: if (text_num(v.s, v.n, &i, &d)) return d; return 0.0;
     default: return 0.0;
     }
 }
-static int v_isnum(val v) { return v.t == T_INT || v.t == T_REAL; }
+static int v_isnum(val v) { return v.t == T_INT || v.t == T_REAL || v.t == T_BIG; }
 static int v_truthy(val v) {
     if (v.t == T_NULL) return 0;
     if (v.t == T_INT) return v.i != 0;
+    if (v.t == T_BIG) return 1;                 /* never zero: zero is a T_INT */
     return v_num(v) != 0.0;
 }
 
@@ -202,6 +491,7 @@ static const char *v_str(arena *a, val v, size_t *len) {
     switch (v.t) {
     case T_NULL: if (len) *len = 0; return NULL;
     case T_INT: { size_t l = fmt_int(tmp, v.i); if (len) *len = l; return ar_strndup(a, tmp, l); }
+    case T_BIG: { char dg[BDIG]; uint64_t x[BW]; int n = bw_load(x, v); size_t l = bw_to_dec(x, n, dg); if (len) *len = l; return ar_strndup(a, dg, l); }
     case T_REAL: fmt_real(tmp, sizeof tmp, v.r); break;
     default:
         if (len) *len = v.n;
@@ -222,6 +512,9 @@ static int v_cmp(val a, val b) {
     if (ca == 0) return 0;
     if (ca == 1) {
         if (a.t == T_INT && b.t == T_INT) return a.i < b.i ? -1 : a.i > b.i;
+        if (v_isint(a) && v_isint(b)) { uint64_t x[BW], y[BW]; int n1 = bw_load(x, a), n2 = bw_load(y, b); return bw_cmp(x, y, n1 > n2 ? n1 : n2); }
+        if (a.t == T_BIG) return big_real_cmp(a, b.r);
+        if (b.t == T_BIG) return -big_real_cmp(b, a.r);
         double x = v_num(a), y = v_num(b);
         return x < y ? -1 : x > y;
     }
@@ -233,14 +526,22 @@ static int v_cmp(val a, val b) {
 /* comparison operators: a number meets numeric-looking text as a number */
 static int v_cmp_aff(val a, val b) {
     long long i; double d;
-    if (v_isnum(a) && b.t == T_TEXT && text_num(b.s, b.n, &i, &d)) b = v_real(d);
-    else if (v_isnum(b) && a.t == T_TEXT && text_num(a.s, a.n, &i, &d)) a = v_real(d);
+    uint64_t x[BW]; char lb[BLIM * 8];
+    val *t = NULL;
+    if (v_isnum(a) && b.t == T_TEXT) t = &b;
+    else if (v_isnum(b) && a.t == T_TEXT) t = &a;
+    if (t) {
+        int k = text_num(t->s, t->n, &i, &d);
+        if (k == 1) *t = v_int(i);
+        else if (k == 2) *t = v_real(d);
+        else if (k == 3) { text_big(t->s, t->n, x); *t = big_view(x, lb); }
+    }
     return v_cmp(a, b);
 }
 
 /* malloc'd copy (for values that must outlive the row arena) */
 static val v_keep(val v) {
-    if (v.t == T_TEXT) {
+    if (v.t == T_TEXT || v.t == T_BIG) {
         char *p = (char *)malloc(v.n + 1);
         if (!p) abort();
         memcpy(p, v.s, v.n); p[v.n] = '\0';
@@ -248,19 +549,25 @@ static val v_keep(val v) {
     }
     return v;
 }
-static void v_drop(val *v) { if (v->t == T_TEXT) free((void *)v->s); *v = v_null(); }
+static void v_drop(val *v) { if (v->t == T_TEXT || v->t == T_BIG) free((void *)v->s); *v = v_null(); }
 
 /* canonical key for hashing (join: numeric-looking text joins numbers) */
 static void v_canon(sbuf *b, val v, int affinity) {
     long long i; double d;
+    uint64_t x[BW]; char lb[BLIM * 8];
     if (v.t == T_TEXT && affinity) {
         int k = text_num(v.s, v.n, &i, &d);
         if (k == 1) v = v_int(i); else if (k == 2) v = v_real(d);
+        else if (k == 3) { text_big(v.s, v.n, x); v = big_view(x, lb); }
     }
-    if (v.t == T_REAL && v.r == floor(v.r) && fabs(v.r) < 9.0e18) v = v_int((long long)v.r);
+    if (v.t == T_REAL && v.r == floor(v.r) && isfinite(v.r)) {      /* a whole REAL keys as the integer it equals */
+        if (fabs(v.r) < 9223372036854775808.0) v = v_int((long long)v.r);
+        else if (!bw_from_double(x, v.r)) v = big_view(x, lb);
+    }
     switch (v.t) {
     case T_NULL: sb_putn(b, "N", 2); break;
     case T_INT: { char t[9]; t[0] = 'i'; memcpy(t + 1, &v.i, 8); sb_putn(b, t, 9); break; }   /* equality-only key: raw bytes */
+    case T_BIG: sb_putn(b, "b", 1); sb_putn(b, v.s, v.n); break;     /* fewest limbs: one form per value */
     case T_REAL: { char t[9]; t[0] = 'r'; memcpy(t + 1, &v.r, 8); sb_putn(b, t, 9); break; }
     default: sb_putn(b, "t", 1); sb_putn(b, v.s, v.n); sb_putn(b, "", 1); break;
     }
@@ -378,7 +685,9 @@ static int json_parse(arena *a, const char *s, size_t n, jobj *out) {
             while (p < e && (isdigit((unsigned char)*p) || *p == '-' || *p == '+' || *p == '.' || *p == 'e' || *p == 'E')) p++;
             long long i; double d;
             int k = text_num(st, (size_t)(p - st), &i, &d);
-            if (k == 1) v = v_int(i); else if (k == 2) v = v_real(d); else return -1;
+            if (k == 1) v = v_int(i); else if (k == 2) v = v_real(d);
+            else if (k == 3) v = text_bigval(a, st, (size_t)(p - st));
+            else return -1;
         }
         if (out->n == cap) {
             jfield *nf = (jfield *)ar_alloc(a, sizeof(jfield) * (size_t)cap * 2);
@@ -417,6 +726,7 @@ static void json_put_val(sbuf *b, val v) {
     switch (v.t) {
     case T_NULL: sb_puts(b, "null"); break;
     case T_INT: { char t[24]; sb_putn(b, t, fmt_int(t, v.i)); break; }
+    case T_BIG: { char dg[BDIG]; uint64_t x[BW]; int n = bw_load(x, v); sb_putn(b, dg, bw_to_dec(x, n, dg)); break; }   /* exact digits */
     case T_REAL:
         if (isfinite(v.r)) {
             char tmp[48]; size_t tl = fmt_g17(tmp, sizeof tmp, v.r);
@@ -596,7 +906,12 @@ static expr *p_primary(parser *p) {
         expr *e = mk(p, X_LIT);
         long long i; double d;
         int k = text_num(t->s, t->n, &i, &d);
-        if (k == 1) e->lit = v_int(i); else if (k == 2) e->lit = v_real(d); else { perr(p, NULL); return NULL; }
+        if (k == 1) e->lit = v_int(i); else if (k == 2) e->lit = v_real(d);
+        else if (k == 3) e->lit = text_bigval(p->a, t->s, t->n);
+        else {
+            size_t q = 0; while (q < t->n && isdigit((unsigned char)t->s[q])) q++;
+            perr(p, q == t->n ? "integer literal past 4096 bits" : NULL); return NULL;
+        }
         return e;
     }
     if (t->k == K_STR) {
@@ -889,7 +1204,7 @@ static void p_create(parser *p, stmt *s) {
             else if (accept_kw(p, "DEFAULT")) {
                 expr *e = p_unary(p);
                 if (e && e->op == X_LIT) { d->has_def = 1; d->def = e->lit; }
-                else if (e && e->op == X_NEG && e->a && e->a->op == X_LIT) { d->has_def = 1; d->def = e->a->lit; if (d->def.t == T_INT) d->def.i = -d->def.i; else d->def.r = -d->def.r; }
+                else if (e && e->op == X_NEG && e->a && e->a->op == X_LIT) { d->has_def = 1; d->def = e->a->lit; if (v_isint(d->def)) d->def = v_negate(p->a, d->def); else if (d->def.t == T_REAL) d->def.r = -d->def.r; }
                 else { perr(p, "DEFAULT must be a literal in v0.3"); return; }
             }
             else if (accept_kw(p, "REFERENCES")) { d->reft = ident(p); if (accept_op(p, "(")) { ident(p); expect_op(p, ")"); } }
@@ -1136,17 +1451,32 @@ enum { M_SCAN, M_PK, M_KEY, M_PHI, M_HASH };
 typedef struct hent { char *k; size_t kl; zchg_store_record_t **r; int n, cap; struct hent *next; } hent;
 typedef struct { hent **b; size_t nb, cnt; } htab;
 
-static uint64_t fnv(const char *s, size_t n) { uint64_t h = 1469598103934665603ULL; for (size_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ULL; } return h; }
+/* hash for the in-memory tables (groups, joins, column snapshots): our own
+ * ladder, 8 bytes a step: xor the word in, scale (a, b) -> (a + b, a), turn;
+ * then two add-rotate-xor folds. Nothing outside the repo's own mix. */
+static uint64_t rotl64(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
+static uint64_t khash(const char *s, size_t n) {
+    uint64_t a = (uint64_t)n, b = 0x0123456789ABCDEFULL, w, t;
+    for (;;) {
+        size_t k = n < 8 ? n : 8;
+        w = 0; memcpy(&w, s, k);
+        a ^= w; t = a + b; b = a; a = rotl64(t, 23);
+        if (n <= 8) break;
+        s += 8; n -= 8;
+    }
+    for (int r = 0; r < 2; r++) { b ^= rotl64(a, 21); a += rotl64(b, 13); b ^= rotl64(a, 34); a += b; }
+    return a ^ b;
+}
 static hent *ht_get(htab *h, const char *k, size_t kl, int create) {
     if (!h->b) { if (!create) return NULL; h->nb = 1024; h->b = (hent **)calloc(h->nb, sizeof(hent *)); if (!h->b) abort(); }
-    uint64_t x = fnv(k, kl);
+    uint64_t x = khash(k, kl);
     for (hent *e = h->b[x % h->nb]; e; e = e->next) if (e->kl == kl && !memcmp(e->k, k, kl)) return e;
     if (!create) return NULL;
     if (h->cnt > h->nb * 2) {
         size_t nb = h->nb * 4;
         hent **b = (hent **)calloc(nb, sizeof(hent *));
         if (!b) abort();
-        for (size_t i = 0; i < h->nb; i++) for (hent *e = h->b[i], *nx; e; e = nx) { nx = e->next; uint64_t y = fnv(e->k, e->kl); e->next = b[y % nb]; b[y % nb] = e; }
+        for (size_t i = 0; i < h->nb; i++) for (hent *e = h->b[i], *nx; e; e = nx) { nx = e->next; uint64_t y = khash(e->k, e->kl); e->next = b[y % nb]; b[y % nb] = e; }
         free(h->b); h->b = b; h->nb = nb;
     }
     hent *e = (hent *)calloc(1, sizeof(hent));
@@ -1202,7 +1532,26 @@ typedef struct {
     char **cols; int ncols;   /* columns for '*' */
 } source;
 
-typedef struct { long long cnt, isum; double sum, err; int allint, has; val best; } aggst;
+typedef struct { long long cnt; __int128 isum; double sum, err; int allint, has; val best; uint64_t *wsum; } aggst;
+/* SUM of integers: a 128-bit running sum (the carry goes to the next limb
+ * and stays there), and values past 64 bits into a wide sum beside it */
+/* lazy carry: the limbs in use are added as they stand (read unsigned), the
+ * carry runs up only as far as it goes; a negative value is its limbs less
+ * 2^(64 n), so only a count per n is kept and taken off once, at the end */
+static void agg_wide(aggst *a, const uint64_t *x, int n) {
+    if (!a->wsum) { a->wsum = (uint64_t *)calloc(2 * BW + 1, sizeof(uint64_t)); if (!a->wsum) abort(); }
+    uint64_t *acc = a->wsum;
+    unsigned c = bw_adc(acc, acc, x, n, 0);
+    for (int i = n; c && i < BW; i++) { acc[i]++; c = acc[i] == 0; }
+    if (x[n - 1] >> 63) a->wsum[BW + n]++;
+}
+static void agg_wide_total(const aggst *a, uint64_t *x) {
+    memcpy(x, a->wsum, sizeof(uint64_t) * BW);
+    for (int k = 1; k <= BLIM; k++) {
+        uint64_t b = a->wsum[BW + k];
+        for (int i = k; i < BW && b; i++) { uint64_t o = x[i]; x[i] = o - b; b = o < b; }
+    }
+}
 
 /* compensated sum (Kahan-Babuska-Neumaier), the same rounding SQLite's sum/avg use */
 static void kbn_add(aggst *a, double x) {
@@ -1292,7 +1641,7 @@ static jobj align_cols(arena *a, jobj *o, schema *sc) {
 
 static colcache *pack_cols(jobj *o) {
     size_t sz = sizeof(colcache) + sizeof(jfield) * (size_t)o->n;
-    for (int i = 0; i < o->n; i++) { sz += strlen(o->f[i].k) + 1; if (o->f[i].v.t == T_TEXT) sz += o->f[i].v.n + 1; }
+    for (int i = 0; i < o->n; i++) { sz += strlen(o->f[i].k) + 1; if (o->f[i].v.t == T_TEXT || o->f[i].v.t == T_BIG) sz += o->f[i].v.n + 1; }
     colcache *cc = (colcache *)malloc(sz);
     if (!cc) return NULL;
     cc->n = o->n; cc->aligned = 0; cc->sc = NULL; cc->gen = 0;
@@ -1301,7 +1650,7 @@ static colcache *pack_cols(jobj *o) {
         size_t kl = strlen(o->f[i].k) + 1;
         memcpy(p, o->f[i].k, kl); cc->f[i].k = p; p += kl;
         cc->f[i].v = o->f[i].v;
-        if (o->f[i].v.t == T_TEXT) {
+        if (o->f[i].v.t == T_TEXT || o->f[i].v.t == T_BIG) {
             memcpy(p, o->f[i].v.s, o->f[i].v.n); p[o->f[i].v.n] = '\0';
             cc->f[i].v.s = p; p += o->f[i].v.n + 1;
         }
@@ -1336,6 +1685,9 @@ static jobj *src_obj(ctx *c, source *s) {
     }
     return &s->obj;
 }
+
+static char *pk_text(val v);
+static val affinity_c(arena *a, int code, val v);
 
 static val col_value(ctx *c, source *s, expr *e) {
     zchg_store_record_t *r = s->rec;
@@ -1383,6 +1735,22 @@ static int like_match(const char *p, size_t pn, const char *s, size_t sn) {
     return pi == pn;
 }
 
+/* an operand: 1 = 64-bit integer (*i), 2 = real (*d), 3 = integer past 64 bits (*d its nearest double) */
+static int arith_kind(val v, long long *i, double *d) {
+    switch (v.t) {
+    case T_INT: *i = v.i; return 1;
+    case T_REAL: *d = v.r; return 2;
+    case T_BIG: return 3;                          /* its double only if a REAL meets it */
+    default: { int k = text_num(v.s, v.n, i, d); if (k == 0) { *i = 0; return 1; } return k; }
+    }
+}
+static int arith_wide(val v, int k, long long i, uint64_t *x) {
+    if (k == 1) { bw_i64(x, i); return 1; }
+    if (v.t == T_BIG) return bw_load(x, v);
+    text_big(v.s, v.n, x);
+    return bw_len(x, BW);
+}
+
 static val arith(ctx *c, int fn, val a, val b) {
     if (a.t == T_NULL || b.t == T_NULL) return v_null();
     if (fn == B_CAT) {
@@ -1392,27 +1760,54 @@ static val arith(ctx *c, int fn, val a, val b) {
         memcpy(o, sa, la); memcpy(o + la, sb, lb); o[la + lb] = '\0';
         return v_text(o, la + lb);
     }
-    long long ia, ib; double da, db;
-    int ka = a.t == T_INT ? 1 : a.t == T_REAL ? 2 : text_num(a.s, a.n, &ia, &da);
-    int kb = b.t == T_INT ? 1 : b.t == T_REAL ? 2 : text_num(b.s, b.n, &ib, &db);
-    if (a.t == T_INT) ia = a.i; else if (a.t == T_REAL) da = a.r; else if (ka == 0) { ka = 1; ia = 0; }
-    if (b.t == T_INT) ib = b.i; else if (b.t == T_REAL) db = b.r; else if (kb == 0) { kb = 1; ib = 0; }
-    if (ka == 1 && kb == 1) {
+    /* 64 bits while it fits: the overflow flag says when it does not */
+    if (a.t == T_INT && b.t == T_INT) {
+        long long r;
         switch (fn) {
-        case B_ADD: return v_int((long long)((unsigned long long)ia + (unsigned long long)ib));
-        case B_SUB: return v_int((long long)((unsigned long long)ia - (unsigned long long)ib));
-        case B_MUL: return v_int((long long)((unsigned long long)ia * (unsigned long long)ib));
-        case B_DIV: if (ib == 0 || (ia == (-9223372036854775807LL - 1) && ib == -1)) return v_null(); return v_int(ia / ib);
-        case B_MOD: if (ib == 0 || ib == -1) return ib == 0 ? v_null() : v_int(0); return v_int(ia % ib);
+        case B_ADD: if (!__builtin_add_overflow(a.i, b.i, &r)) return v_int(r); break;
+        case B_SUB: if (!__builtin_sub_overflow(a.i, b.i, &r)) return v_int(r); break;
+        case B_MUL: if (!__builtin_mul_overflow(a.i, b.i, &r)) return v_int(r); break;
+        case B_DIV: if (b.i == 0) return v_null(); if (!(a.i == (-9223372036854775807LL - 1) && b.i == -1)) return v_int(a.i / b.i); break;
+        case B_MOD: if (b.i == 0) return v_null(); if (b.i == -1) return v_int(0); return v_int(a.i % b.i);
         }
     }
+    long long ia = 0, ib = 0; double da = 0, db = 0;
+    int ka = arith_kind(a, &ia, &da), kb = arith_kind(b, &ib, &db);
+    if (ka != 2 && kb != 2) {                       /* integers: exact, widened past 64 bits */
+        uint64_t x[BW], y[BW], r[BW], m[BW];
+        int ovf = 0, n;
+        int na = arith_wide(a, ka, ia, x), nb = arith_wide(b, kb, ib, y);
+        switch (fn) {
+        case B_ADD: n = bw_add(r, x, y, bw_room(na, nb)); break;
+        case B_SUB: n = bw_sub(r, x, y, bw_room(na, nb)); break;
+        case B_MUL: n = bw_mul(r, x, na, y, nb); ovf = n < 0; break;
+        default:
+            if (nb == 1 && y[0] == 0) return v_null();
+            bw_divmod(r, m, x, na, y, nb); n = BW;
+            if (fn == B_MOD) memcpy(r, m, sizeof r);
+            break;
+        }
+        val v = ovf ? v_null() : bw_val(c->ar, r, n, &ovf);
+        if (ovf) { cerr(c, "integer overflow"); return v_null(); }
+        return v;
+    }
+    if (a.t == T_BIG) da = big_num(a);
+    if (b.t == T_BIG) db = big_num(b);
     double x = ka == 1 ? (double)ia : da, y = kb == 1 ? (double)ib : db;
     switch (fn) {
     case B_ADD: return v_real(x + y);
     case B_SUB: return v_real(x - y);
     case B_MUL: return v_real(x * y);
     case B_DIV: if (y == 0.0) return v_null(); return v_real(x / y);
-    case B_MOD: { long long xi = (long long)x, yi = (long long)y; if (yi == 0) return v_null(); return v_real((double)(xi % yi)); }
+    case B_MOD: {                                   /* both cut to integers, as SQLite does; exact */
+        uint64_t X[BW], Y[BW], q[BW], m[BW];
+        int nx = BW, ny = BW;
+        if (ka == 2) { if (bw_from_double(X, x)) return v_null(); } else nx = arith_wide(a, ka, ia, X);
+        if (kb == 2) { if (bw_from_double(Y, y)) return v_null(); } else ny = arith_wide(b, kb, ib, Y);
+        if (bw_len(Y, BW) == 1 && Y[0] == 0) return v_null();
+        bw_divmod(q, m, X, nx, Y, ny);
+        return v_real(bw_to_double(m, BW));
+    }
     }
     return v_null();
 }
@@ -1422,7 +1817,23 @@ static val agg_result(ctx *c, expr *e) {
     aggst *a = &c->g->st[e->aggi];
     switch (e->fn) {
     case A_COUNT: return v_int(a->cnt);
-    case A_SUM: if (!a->has) return v_null(); return a->allint ? v_int(a->isum) : v_real(a->sum + a->err);
+    case A_SUM: {
+        if (!a->has) return v_null();
+        if (!a->allint) {                   /* REALs too: the integers past 64 bits join the float sum now */
+            double extra = 0.0;
+            if (a->wsum) { uint64_t w[BW]; agg_wide_total(a, w); extra = bw_to_double(w, BW); }
+            return v_real(a->sum + a->err + extra);
+        }
+        if (!a->wsum && a->isum == (__int128)(long long)a->isum) return v_int((long long)a->isum);
+        uint64_t x[BW], y[BW]; int o = 0;
+        if (a->wsum) agg_wide_total(a, x); else memset(x, 0, sizeof x);
+        y[0] = (uint64_t)a->isum; y[1] = (uint64_t)((unsigned __int128)a->isum >> 64);
+        bw_fill(y, 2);
+        bw_add(x, x, y, BW);
+        val v = bw_val(c->ar, x, BW, &o);
+        if (o) { cerr(c, "integer overflow"); return v_null(); }
+        return v;
+    }
     case A_TOTAL: return v_real(a->sum + a->err);
     case A_AVG: if (!a->has) return v_null(); return v_real((a->sum + a->err) / (double)a->cnt);
     case A_MIN: case A_MAX: return a->has ? a->best : v_null();
@@ -1447,7 +1858,7 @@ static val call_func(ctx *c, expr *e) {
     }
     if (n < 1) { cerr(c, "wrong number of arguments to function %s()", f); return v_null(); }
     if (!strcasecmp(f, "TYPEOF")) {
-        static const char *nm[] = { "null", "integer", "real", "text" };
+        static const char *nm[] = { "null", "integer", "real", "text", "integer" };
         return v_text(nm[a.t], strlen(nm[a.t]));
     }
     if (a.t == T_NULL) return v_null();
@@ -1463,7 +1874,8 @@ static val call_func(ctx *c, expr *e) {
         return v_int(cnt);
     }
     if (!strcasecmp(f, "ABS")) {
-        if (a.t == T_INT) return v_int(a.i < 0 ? -a.i : a.i);
+        if (a.t == T_INT) return a.i < 0 ? v_negate(c->ar, a) : a;
+        if (a.t == T_BIG) return big_neg_p(a) ? v_negate(c->ar, a) : a;
         return v_real(fabs(v_num(a)));
     }
     if (!strcasecmp(f, "ROUND")) {
@@ -1526,7 +1938,7 @@ static val eval(ctx *c, expr *e) {
     case X_NEG: {
         val v = eval(c, e->a);
         if (v.t == T_NULL) return v;
-        if (v.t == T_INT) return v_int(-v.i);
+        if (v_isint(v)) return v_negate(c->ar, v);
         return v_real(-v_num(v));
     }
     case X_NOT: { val v = eval(c, e->a); if (v.t == T_NULL) return v; return v_int(!v_truthy(v)); }
@@ -1808,13 +2220,13 @@ static int produce(ctx *c) {
 
 static group *group_find(ctx *c, const char *k, size_t kl) {
     if (!c->gb) { c->gnb = 1024; c->gb = (group **)calloc(c->gnb, sizeof(group *)); if (!c->gb) abort(); }
-    uint64_t h = fnv(k, kl);
+    uint64_t h = khash(k, kl);
     for (group *g = c->gb[h % c->gnb]; g; g = g->hnext) if (g->kl == kl && !memcmp(g->k, k, kl)) return g;
     if (c->gcount > c->gnb * 2) {
         size_t nb = c->gnb * 4;
         group **b = (group **)calloc(nb, sizeof(group *));
         if (!b) abort();
-        for (group *g = c->ghead; g; g = g->next) { uint64_t y = fnv(g->k, g->kl); g->hnext = b[y % nb]; b[y % nb] = g; }
+        for (group *g = c->ghead; g; g = g->next) { uint64_t y = khash(g->k, g->kl); g->hnext = b[y % nb]; b[y % nb] = g; }
         free(c->gb); c->gb = b; c->gnb = nb;
     }
     group *g = (group *)calloc(1, sizeof(group));
@@ -1826,7 +2238,7 @@ static group *group_find(ctx *c, const char *k, size_t kl) {
     if (!g->recs || !g->st) abort();
     for (int i = 0; i < c->naggs; i++) g->st[i].allint = 1;
     for (int i = 0; i < c->nsrc; i++) g->recs[i] = c->src[i].rec;
-    uint64_t y = fnv(k, kl);
+    uint64_t y = khash(k, kl);
     g->hnext = c->gb[y % c->gnb]; c->gb[y % c->gnb] = g;
     if (c->gtail) c->gtail->next = g; else c->ghead = g;
     c->gtail = g; c->gcount++;
@@ -1850,7 +2262,13 @@ static void agg_step(ctx *c, group *g) {
         long long i2; double d;
         if (v.t == T_INT) { a->isum += v.i; kbn_add(a, (double)v.i); }
         else if (v.t == T_REAL) { a->allint = 0; kbn_add(a, v.r); }
-        else { int k = text_num(v.s, v.n, &i2, &d); if (k == 1) { a->isum += i2; kbn_add(a, d); } else { a->allint = 0; kbn_add(a, k ? d : 0.0); } }
+        else if (v.t == T_BIG) { uint64_t x[BW]; int n = bw_load(x, v); agg_wide(a, x, n); if (e->fn != A_SUM) kbn_add(a, bw_to_double(x, n)); }
+        else {
+            int k = text_num(v.s, v.n, &i2, &d);
+            if (k == 1) { a->isum += i2; kbn_add(a, d); }
+            else if (k == 3) { uint64_t x[BW]; text_big(v.s, v.n, x); agg_wide(a, x, bw_len(x, BW)); if (e->fn != A_SUM) kbn_add(a, d); }
+            else { a->allint = 0; kbn_add(a, k ? d : 0.0); }
+        }
     }
 }
 
@@ -1931,7 +2349,7 @@ static void compile_filters(ctx *c, arena *pa) {
 static void filters_bind(ctx *c) {
     for (int i = 0; i < c->nflt; i++) {   /* constants: once per run */
         c->flt[i].kv = eval(c, c->flt[i].k);
-        c->flt[i].kh = c->flt[i].kv.t == T_TEXT ? fnv(c->flt[i].kv.s, c->flt[i].kv.n) : 0;
+        c->flt[i].kh = c->flt[i].kv.t == T_TEXT ? khash(c->flt[i].kv.s, c->flt[i].kv.n) : 0;
     }
 }
 static int filters_pass(ctx *c, zchg_store_record_t *r) {
@@ -2024,7 +2442,7 @@ static int snap_fill(ctx *c, source *tmp, colsnap *n, size_t row, zchg_store_rec
         val v = o->f[ci].v;
         uint64_t h = 0;
         if (v.t == T_TEXT) {
-            h = fnv(v.s, v.n);
+            h = khash(v.s, v.n);
             if (itab) {
                 const char **it = itab + (size_t)ci * icap; uint64_t *ih = ihash + (size_t)ci * icap; uint32_t *il = ilen + (size_t)ci * icap;
                 size_t q = (size_t)(h >> 7) & (icap - 1);
@@ -2034,7 +2452,7 @@ static int snap_fill(ctx *c, source *tmp, colsnap *n, size_t row, zchg_store_rec
                 }
                 v.s = it[q];
             } else v.s = ar_strndup(&n->txt, v.s, v.n);
-        }
+        } else if (v.t == T_BIG) v.s = ar_strndup(&n->txt, v.s, v.n);
         n->cols[(size_t)ci * n->cap + row] = v;
         n->th[(size_t)ci * n->cap + row] = h;
     }
@@ -2229,6 +2647,8 @@ static int run_level(ctx *c, int lvl) {
     case M_PK: case M_KEY: case M_PHI: {
         val pv = eval(c, s->probe);
         if (c->err) return 1;
+        if (pv.t == T_TEXT && s->mode == M_PK && s->sc && s->sc->key >= 0)    /* the key column's affinity, as on INSERT */
+            pv = affinity_c(c->ar, s->sc->defs[s->sc->key].aff, pv);
         zchg_store_record_t *r = NULL;
         if (pv.t == T_INT && s->mode == M_PK && s->snap) {   /* integer key in the snapshot's key map */
             long k = snap_find(s->snap, pv.i);
@@ -2250,7 +2670,8 @@ static int run_level(ctx *c, int lvl) {
                 r = zchg_store_get(st, ar_strndup(c->ar, t, l));
             } else {
                 long long i; double d;
-                if (pv.t == T_REAL && text_num(t, l, &i, &d) && d == floor(d)) { t = v_str(c->ar, v_int((long long)d), &l); }
+                (void)i; (void)d;   /* a REAL key: the text its row's key was written with */
+                if (pv.t == T_REAL) { char *pt = pk_text(pv); l = strlen(pt); t = ar_strndup(c->ar, pt, l); free(pt); }
                 r = zchg_store_get_by_addr(st, zchg_compute_phi_tau_from(s->prefix_phi, t, l));
             }
             if (r && !rec_in_table(s, r)) r = NULL;
@@ -2358,7 +2779,7 @@ static void ctx_free(ctx *c) {
     free(c->oexpr); free(c->oname);
     for (group *g = c->ghead, *n; g; g = n) {
         n = g->next;
-        for (int i = 0; i < c->naggs; i++) v_drop(&g->st[i].best);
+        for (int i = 0; i < c->naggs; i++) { v_drop(&g->st[i].best); free(g->st[i].wsum); }
         free(g->k); free(g->recs); free(g->st); free(g);
     }
     free(c->gb);
@@ -2434,6 +2855,7 @@ static long long const_int(ctx *c, expr *e, long long dflt) {
     if (!e) return dflt;
     if (refmask(e)) { cerr(c, "LIMIT/OFFSET must be constant"); return dflt; }
     val v = eval(c, e);
+    if (v.t == T_BIG) return big_neg_p(v) ? (-9223372036854775807LL - 1) : 9223372036854775807LL;
     return v.t == T_NULL ? dflt : (long long)v_num(v);
 }
 
@@ -2573,6 +2995,7 @@ static int exec_select(hdgl_db *db, stmt *s, arena *pa, hdgl_callback cb, void *
 static char *pk_text(val v) {
     char tmp[64];
     if (v.t == T_INT) fmt_int(tmp, v.i);
+    else if (v.t == T_BIG) { char dg[BDIG]; uint64_t x[BW]; int n = bw_load(x, v); bw_to_dec(x, n, dg); return xstrdup(dg); }
     else if (v.t == T_REAL) { if (v.r == floor(v.r) && fabs(v.r) < 9e18) fmt_int(tmp, (long long)v.r); else fmt_g17(tmp, sizeof tmp, v.r); }
     else if (v.t == T_TEXT) { char *p = (char *)malloc(v.n + 1); if (!p) abort(); memcpy(p, v.s, v.n); p[v.n] = '\0'; return p; }
     else return NULL;
@@ -2585,8 +3008,11 @@ static char *make_key(const char *table, const char *pk) {
     memcpy(k, table, a); k[a] = '/'; memcpy(k + a + 1, pk, b + 1);
     return k;
 }
-static void ref_hex(const char *reft, const char *pk, char out[17]) {
+/* the parent row's phi address as 16 hex; 0 when "reft/pk" is longer than a
+ * key can be (no such row can exist; the asm build does the same) */
+static int ref_hex(const char *reft, const char *pk, char out[17]) {
     char kb[256]; size_t a = strlen(reft), b = strlen(pk);
+    if (a + b + 1 > ZCHG_STORE_KEY_MAX) return 0;
     char *k = a + b + 2 <= sizeof kb ? kb : (char *)malloc(a + b + 2);
     if (!k) abort();
     memcpy(k, reft, a); k[a] = '/'; memcpy(k + a + 1, pk, b + 1);
@@ -2595,6 +3021,7 @@ static void ref_hex(const char *reft, const char *pk, char out[17]) {
     static const char hx[] = "0123456789abcdef";
     for (int i = 15; i >= 0; i--) { out[i] = hx[h & 15]; h >>= 4; }
     out[16] = '\0';
+    return 1;
 }
 
 /* column affinity from the declared type, SQLite-style */
@@ -2620,7 +3047,7 @@ static val affinity_c(arena *a, int code, val v) {
     if (code == 0 || v.t == T_NULL) return v;
     long long i; double d;
     if (code == 1) {
-        if (v.t == T_TEXT) { int k = text_num(v.s, v.n, &i, &d); if (k == 1) return v_int(i); if (k == 2) return d == floor(d) && fabs(d) < 9e18 ? v_int((long long)d) : v_real(d); }
+        if (v.t == T_TEXT) { int k = text_num(v.s, v.n, &i, &d); if (k == 1) return v_int(i); if (k == 3) return text_bigval(a, v.s, v.n); if (k == 2) return d == floor(d) && fabs(d) < 9e18 ? v_int((long long)d) : v_real(d); }
         if (v.t == T_REAL && v.r == floor(v.r) && fabs(v.r) < 9e18) return v_int((long long)v.r);
         return v;
     }
@@ -2632,11 +3059,12 @@ static val affinity_c(arena *a, int code, val v) {
     if (code == 4) {
         if (v.t == T_TEXT) { if (text_num(v.s, v.n, &i, &d)) return v_real(d); return v; }
         if (v.t == T_INT) return v_real((double)v.i);
+        if (v.t == T_BIG) return v_real(big_num(v));
         if (v.t == T_REAL && v.r == 0.0) return v_real(0.0);   /* stored -0.0 reads back as 0.0, as in SQLite */
         return v;
     }
     /* NUMERIC */
-    if (v.t == T_TEXT) { int k = text_num(v.s, v.n, &i, &d); if (k == 1) return v_int(i); if (k == 2) return v_real(d); }
+    if (v.t == T_TEXT) { int k = text_num(v.s, v.n, &i, &d); if (k == 1) return v_int(i); if (k == 2) return v_real(d); if (k == 3) return text_bigval(a, v.s, v.n); }
     return v;
 }
 #define affinity(ar, def, v) affinity_c((ar), (def).aff, (v))
@@ -2650,18 +3078,25 @@ static void rowid_cb(zchg_store_record_t *r, void *u) {
     long long i; double d;
     if (text_num(sl + 1, strlen(sl + 1), &i, &d) == 1) { if (!rs->any || i > rs->mx) rs->mx = i; rs->any = 1; }
 }
-static long long next_rowid(hdgl_db *db, schema *sc) {
+/* one past the largest; the smallest 64-bit value stands for "none left"
+ * (the largest key is 2^63 - 1): never a wrap to negative rowids */
+#define ROWID_FULL (-9223372036854775807LL - 1)
+static long long rowid_after(long long i) { return i == 9223372036854775807LL ? ROWID_FULL : i + 1; }
+static int next_rowid(hdgl_db *db, schema *sc, long long *out) {
     if (!sc->rowid_known) {
         rowid_scan rs = { 0, 0 };
         zchg_store_scan_type(db->store, sc->name, rowid_cb, &rs);
-        sc->next_rowid = rs.any ? rs.mx + 1 : 1;
+        sc->next_rowid = rs.any ? rowid_after(rs.mx) : 1;
         sc->rowid_known = 1;
     }
-    return sc->next_rowid++;
+    if (sc->next_rowid == ROWID_FULL) return -1;
+    *out = sc->next_rowid;
+    sc->next_rowid = rowid_after(sc->next_rowid);
+    return 0;
 }
 static void bump_rowid(schema *sc, const char *pk) {
     long long i; double d;
-    if (sc->rowid_known && text_num(pk, strlen(pk), &i, &d) == 1 && i >= sc->next_rowid) sc->next_rowid = i + 1;
+    if (sc->rowid_known && sc->next_rowid != ROWID_FULL && text_num(pk, strlen(pk), &i, &d) == 1 && i >= sc->next_rowid) sc->next_rowid = rowid_after(i);
 }
 
 /* serialize column values in schema order, then any extras */
@@ -2701,13 +3136,13 @@ static void tx_note(hdgl_db *db, const char *key) {
         size_t *ns = (size_t *)calloc(nc, sizeof(size_t));
         if (!ns) abort();
         for (size_t i = 0; i < db->nundo; i++) {
-            size_t h = (size_t)fnv(db->undo[i].key, strlen(db->undo[i].key)) & (nc - 1);
+            size_t h = (size_t)khash(db->undo[i].key, strlen(db->undo[i].key)) & (nc - 1);
             while (ns[h]) h = (h + 1) & (nc - 1);
             ns[h] = i + 1;
         }
         free(db->uset); db->uset = ns; db->ucap = nc;
     }
-    size_t kl = strlen(key), h = (size_t)fnv(key, kl) & (db->ucap - 1);
+    size_t kl = strlen(key), h = (size_t)khash(key, kl) & (db->ucap - 1);
     while (db->uset[h]) { if (!strcmp(db->undo[db->uset[h] - 1].key, key)) return; h = (h + 1) & (db->ucap - 1); }
     if (db->nundo == db->cundo) { db->cundo = db->cundo ? db->cundo * 2 : 256; db->undo = (struct undo *)realloc(db->undo, db->cundo * sizeof(struct undo)); if (!db->undo) abort(); }
     struct undo *u = &db->undo[db->nundo];
@@ -2807,7 +3242,8 @@ static int insert_rows(hdgl_db *db, schema *sc, stmt *s, const int *map, int nc,
         if (sc->key >= 0 && has[sc->key] && vals[sc->key].t == T_INT) { pki = vals[sc->key].i; pkint = 1; }
         else if (sc->key >= 0 && has[sc->key] && vals[sc->key].t != T_NULL) pk = pk_text(vals[sc->key]);
         else {
-            pki = next_rowid(db, sc); pkint = 1;
+            if (next_rowid(db, sc, &pki)) { *err = xstrdup("no rowid after 9223372036854775807: give the key"); rc = HDGL_ERROR; break; }
+            pkint = 1;
             if (sc->key >= 0) { vals[sc->key] = v_int(pki); has[sc->key] = 1; }
         }
         for (int i = 0; i < sc->ndefs; i++) {
@@ -2830,7 +3266,7 @@ static int insert_rows(hdgl_db *db, schema *sc, stmt *s, const int *map, int nc,
         if (sc->ref >= 0 && has[sc->ref] && vals[sc->ref].t != T_NULL) {
             char *rp = pk_text(vals[sc->ref]);
             refs[r] = (char *)malloc(17); if (!refs[r]) abort();
-            ref_hex(sc->defs[sc->ref].reft, rp, refs[r]);
+            if (!ref_hex(sc->defs[sc->ref].reft, rp, refs[r])) { free(refs[r]); refs[r] = NULL; }
             free(rp);
         }
         jsons[r] = row_json(sc, vals, has, NULL);
@@ -2871,7 +3307,7 @@ static int insert_rows(hdgl_db *db, schema *sc, stmt *s, const int *map, int nc,
             keys[r] = NULL; jsons[r] = NULL;       /* the store keeps them as the record's own */
             if (prc != ZCHG_OK) { snprintf(msg, sizeof msg, "store write failed (%d)", prc); *err = xstrdup(msg); rc = HDGL_ERROR; break; }
             if (pks[r]) bump_rowid(sc, pks[r]);
-            else if (sc->rowid_known && pkis[r] >= sc->next_rowid) sc->next_rowid = pkis[r] + 1;
+            else if (sc->rowid_known && sc->next_rowid != ROWID_FULL && pkis[r] >= sc->next_rowid) sc->next_rowid = rowid_after(pkis[r]);
             { long long li; double ld;
               if (!pks[r]) db->last_rowid = pkis[r];
               else if (text_num(pks[r], strlen(pks[r]), &li, &ld) == 1) db->last_rowid = li; }
@@ -3076,7 +3512,7 @@ static int update_row(ctx *c) {
     char ref[17]; int hasref = 0;
     if (sc->ref >= 0 && has[sc->ref] && vals[sc->ref].t != T_NULL) {
         char *rp = pk_text(vals[sc->ref]);
-        ref_hex(sc->defs[sc->ref].reft, rp, ref); hasref = 1;
+        hasref = ref_hex(sc->defs[sc->ref].reft, rp, ref);
         free(rp);
     }
     char *json = row_json(sc, vals, has, o);
@@ -3089,11 +3525,16 @@ static int update_row(ctx *c) {
  * build (asm/hdgl_sql.asm) also uses, so both leave the same frames in the same
  * order: integer keys first by value, then text keys by bytes (shorter first). */
 static int key_int(const char *s, size_t n, long long *v) {
-    size_t i = 0;
-    if (!n || n > 18) return 0;
-    if (s[0] == '-') { i = 1; if (n == 1) return 0; }
-    for (; i < n; i++) if (s[i] < '0' || s[i] > '9') return 0;
-    *v = strtoll(s, NULL, 10);
+    size_t i = 0; int neg = 0;                  /* -?digits that fit in 64 bits (as asm .q_text_int) */
+    if (n && s[0] == '-') { neg = 1; i = 1; }
+    if (i >= n) return 0;
+    for (size_t j = i; j < n; j++) if (s[j] < '0' || s[j] > '9') return 0;
+    while (i < n - 1 && s[i] == '0') i++;
+    if (n - i > 19) return 0;
+    unsigned long long u = 0;
+    for (; i < n; i++) u = (u << 3) + (u << 1) + (unsigned)(s[i] - '0');
+    if (u > (neg ? 9223372036854775808ULL : 9223372036854775807ULL)) return 0;
+    *v = neg ? (long long)(0ULL - u) : (long long)u;
     return 1;
 }
 static int key_order(const void *pa, const void *pb) {
@@ -3496,6 +3937,7 @@ static int step_collect(void *user, int ncol, const val *v, char **names) {
     for (int i = 0; i < ncol; i++) {
         o[i] = v[i];
         if (v[i].t == T_TEXT) o[i].s = ar_strndup(&st->rar, v[i].s ? v[i].s : "", v[i].s ? v[i].n : 0);
+        else if (v[i].t == T_BIG) o[i].s = ar_strndup(&st->rar, v[i].s, v[i].n);
     }
     st->nrows++;
     return 0;
@@ -3565,7 +4007,7 @@ static const val *cell(hdgl_stmt *st, int i) {
 int hdgl_column_type(hdgl_stmt *st, int i) {
     const val *v = cell(st, i);
     if (!v) return HDGL_NULL;
-    switch (v->t) { case T_INT: return HDGL_INTEGER; case T_REAL: return HDGL_FLOAT; case T_TEXT: return HDGL_TEXT; default: return HDGL_NULL; }
+    switch (v->t) { case T_INT: return HDGL_INTEGER; case T_REAL: return HDGL_FLOAT; case T_TEXT: case T_BIG: return HDGL_TEXT; default: return HDGL_NULL; }   /* past 64 bits: the exact digits */
 }
 long long hdgl_column_int(hdgl_stmt *st, int i) {
     const val *v = cell(st, i);
@@ -3573,6 +4015,7 @@ long long hdgl_column_int(hdgl_stmt *st, int i) {
     if (v->t == T_INT) return v->i;
     if (v->t == T_REAL) return (long long)v->r;
     if (v->t == T_TEXT) return strtoll(v->s, NULL, 10);
+    if (v->t == T_BIG) return big_neg_p(*v) ? (-9223372036854775807LL - 1) : 9223372036854775807LL;
     return 0;
 }
 double hdgl_column_double(hdgl_stmt *st, int i) {
@@ -3581,6 +4024,7 @@ double hdgl_column_double(hdgl_stmt *st, int i) {
     if (v->t == T_INT) return (double)v->i;
     if (v->t == T_REAL) return v->r;
     if (v->t == T_TEXT) return strtod(v->s, NULL);
+    if (v->t == T_BIG) return big_num(*v);
     return 0;
 }
 const char *hdgl_column_text(hdgl_stmt *st, int i, int *len) {

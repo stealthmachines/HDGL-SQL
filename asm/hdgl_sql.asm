@@ -17,7 +17,9 @@
 ;   UPDATE t SET col = v, ... [WHERE col = v]
 ;   DELETE FROM t [WHERE col = v]
 ;   BEGIN / COMMIT
-; Values: integers, 'text' ('' for a quote), NULL. Plain SELECTs list rows
+; Values: integers, 'text' ('' for a quote), NULL. An integer past 64 bits
+; (up to |v| < 2^4095, as the C build holds exactly) is kept as its digits
+; and written as them: no wrap and no conversion. Plain SELECTs list rows
 ; by primary key (numbers in number order). Each statement is one sign.
 ; Not here (the C build has them): expressions, joins, grouping, ordering
 ; words, LIMIT, real numbers.
@@ -124,7 +126,8 @@
 %define ST_FCOL    1760         ; 16 x 32: raw value ptr, raw length (0 NULL), text offset, text length
 %define ST_VTCN    2272         ; Q_TCN then (no schema cache entry reused since)
 %define ST_TNL     2280         ; the table name's length
-%define ST_SIZE    2288
+%define ST_LAFF     2288         ; byte: the lane's key column is INTEGER (bound text -?digits is a number)
+%define ST_SIZE    2296
 
 %define SQLITE_ROW  100
 %define SQLITE_DONE 101
@@ -167,6 +170,8 @@
 %define T_NULL 1
 %define T_INT  2
 %define T_TEXT 3
+%define T_DIG  4                ; an integer past 64 bits: its digits, kept as written (ptr, length)
+%define T_NDIG 5                ;  the same, negative (the '-' is not in the digits)
 
 ; ── output ─────────────────────────────────────────────────────────────────
 ; .q_out  rdi = H, rsi = bytes, rcx = n
@@ -529,10 +534,25 @@
 .qv_int:
     mov  rsi, [rbx + Q_TOK]
     mov  rcx, [rbx + Q_TLEN]
-    call .q_atoi
-    mov  qword [r12], T_INT
-    mov  [r12 + 8], rax
+    call .q_text_num
+    cmp  eax, 1
+    je   .qv_i64
+    cmp  eax, 2
+    jne  .qv_huge
+    lea  rax, [r8 + T_DIG]              ; past 64 bits: the digits themselves
+    mov  [r12], rax
+    mov  [r12 + 8], rsi
+    mov  [r12 + 16], rcx
     jmp  .qv_next
+.qv_i64:
+    mov  qword [r12], T_INT
+    mov  [r12 + 8], rdx
+    jmp  .qv_next
+.qv_huge:
+    pop  r12
+    lea  rsi, [.q_e_huge]
+    mov  rdx, 0
+    jmp  .q_fail
 .qv_text:
     mov  qword [r12], T_TEXT
     mov  rax, [rbx + Q_TOK]
@@ -603,28 +623,90 @@
     sub  rcx, rsi
     ret
 
-; .q_text_int  rsi = text value (folded ''), rcx = n -> CF set and rax = int if it is a plain integer
-.q_text_int:
+; .q_text_num  rsi = text, rcx = n -> eax 0 not a plain integer (-?digits),
+;   1 it fits in 64 bits: rdx = value,
+;   2 past 64 bits, |v| < 2^4095: rsi = first significant digit, rcx = digits, r8d = 1 if negative
+;   (beyond 2^4095: 0, as the C build). Uses rax rcx rdx rsi r8 r9 only.
+.q_text_num:
+    mov  r8d, 0
     test rcx, rcx
-    jz   .ti_no
+    jz   .tn_no
+    cmp  byte [rsi], '-'
+    jne  .tn_d
+    mov  r8d, 1
+    inc  rsi
+    dec  rcx
+    jz   .tn_no
+.tn_d:
     mov  rdx, rsi
     mov  r9, rcx
-    cmp  byte [rdx], '-'
-    jne  .ti_l
-    inc  rdx
-    dec  r9
-    jz   .ti_no
-.ti_l:
+.tn_l:
     movzx eax, byte [rdx]
     sub  eax, '0'
     cmp  eax, 9
-    ja   .ti_no
+    ja   .tn_no
     inc  rdx
     dec  r9
-    jnz  .ti_l
-    cmp  rcx, 18                        ; fits in 64 bits
-    ja   .ti_no
-    call .q_atoi
+    jnz  .tn_l
+.tn_z:                                  ; leading zeros off (one 0 stays)
+    cmp  rcx, 1
+    jbe  .tn_s
+    cmp  byte [rsi], '0'
+    jne  .tn_s
+    inc  rsi
+    dec  rcx
+    jmp  .tn_z
+.tn_s:
+    cmp  rcx, 19
+    ja   .tn_big
+    mov  edx, 0                         ; u = 10u + d as two adds (lea), 19 digits fit unsigned
+    mov  r9, rcx
+    push rsi
+.tn_a:
+    movzx eax, byte [rsi]
+    sub  eax, '0'
+    lea  rdx, [rdx + rdx*4]
+    lea  rdx, [rax + rdx*2]
+    inc  rsi
+    dec  r9
+    jnz  .tn_a
+    pop  rsi
+    mov  rax, 0x7FFFFFFFFFFFFFFF        ; 2^63 - 1, or 2^63 when negative
+    add  rax, r8
+    cmp  rdx, rax
+    ja   .tn_big
+    test r8d, r8d
+    jz   .tn_one
+    neg  rdx
+.tn_one:
+    mov  eax, 1
+    ret
+.tn_big:
+    cmp  rcx, 1233                      ; 2^4095 has 1233 digits
+    jb   .tn_in
+    ja   .tn_no
+    push rsi
+    push rdi
+    push rcx
+    lea  rdi, [.q_p4095]
+    repe cmpsb                          ; below 2^4095 or not
+    pop  rcx
+    pop  rdi
+    pop  rsi
+    jae  .tn_no
+.tn_in:
+    mov  eax, 2
+    ret
+.tn_no:
+    mov  eax, 0
+    ret
+
+; .q_text_int  rsi = text value (folded ''), rcx = n -> CF set and rax = int if it is -?digits that fit in 64 bits
+.q_text_int:
+    call .q_text_num
+    cmp  eax, 1
+    jne  .ti_no
+    mov  rax, rdx
     stc
     ret
 .ti_no:
@@ -774,6 +856,8 @@
     je   .jv_int
     cmp  rax, T_TEXT
     je   .jv_text
+    cmp  rax, T_DIG
+    jae  .jv_dig
     lea  rsi, [.q_k_nulll]
     mov  ecx, 4
     jmp  .jb_put
@@ -786,6 +870,17 @@
     mov  rcx, [rdi + 16]
     mov  edx, 1
     jmp  .jb_jstr
+.jv_dig:                                ; past 64 bits: [-]digits, exactly as the C build writes them
+    push rdi
+    cmp  rax, T_NDIG
+    jne  .jv_dp
+    mov  al, '-'
+    call .jb_c
+.jv_dp:
+    pop  rdi
+    mov  rsi, [rdi + 8]
+    mov  rcx, [rdi + 16]
+    jmp  .jb_put
 
 ; ── reading rows: one field of a flat JSON object ──────────────────────────
 ; .q_jfield  rdi = json, rsi = json length, rdx = name, rcx = name length
@@ -1245,18 +1340,37 @@
     ret
 
 ; ── column snapshots ───────────────────────────────────────────────────────
-; .q_hash  rsi = bytes, rcx = n -> eax (FNV-1a, 32 bits)
-.q_hash:
-    mov  eax, 0x811c9dc5
+; .q_hash  rsi = bytes, rcx = n -> eax (32 bits, for the column snapshot; in memory only)
+.q_hash:                                ; our own ladder: xor the byte in, scale (a, b) -> (a + b, a),
+    push rdx                            ;  turn; then two add-rotate-xor folds (no multiply)
+    push r8
+    mov  eax, ecx
+    mov  edx, 0x01234567
 .qh_l:
     test rcx, rcx
-    jz   .qh_r
-    xor  al, [rsi]
-    imul eax, eax, 0x01000193
+    jz   .qh_f
+    movzx r8d, byte [rsi]
+    xor  eax, r8d
+    lea  r8d, [rax + rdx]
+    mov  edx, eax
+    mov  eax, r8d
+    rol  eax, 5
     inc  rsi
     dec  rcx
     jmp  .qh_l
-.qh_r:
+.qh_f:
+    mov  r8d, eax
+    rol  r8d, 11
+    xor  edx, r8d
+    mov  r8d, edx
+    rol  r8d, 7
+    add  eax, r8d
+    mov  r8d, eax
+    rol  r8d, 17
+    xor  edx, r8d
+    add  eax, edx
+    pop  r8
+    pop  rdx
     ret
 
 ; .snap_sync  rbx = H, Q_CUR set -> rax = the table's snapshot, caught up with
@@ -2061,7 +2175,39 @@
     call .q_value
     mov  rax, [rbx + Q_LASTPAR]
     mov  [rbx + Q_WPAR], rax
+    mov  eax, [rbx + Q_WCOL]            ; an INTEGER column: the value takes its affinity (as in C)
+    cmp  eax, -1
+    je   .wh_r
+    imul rax, rax, C_SZ
+    test qword [rbx + Q_COLS + rax + 16], 1
+    jz   .wh_r
+    lea  rdi, [rbx + Q_WVAL]
+    call .q_aff_int
 .wh_r:
+    ret
+
+; .q_aff_int  rdi = value slot     'text' that is -?digits becomes the number (T_INT or the digits)
+.q_aff_int:
+    cmp  qword [rdi], T_TEXT
+    jne  .ai1_r
+    mov  rsi, [rdi + 8]
+    mov  rcx, [rdi + 16]
+    push rdi
+    call .q_text_num
+    pop  rdi
+    cmp  eax, 1
+    je   .ai1_i
+    cmp  eax, 2
+    jne  .ai1_r
+    lea  rax, [r8 + T_DIG]
+    mov  [rdi], rax
+    mov  [rdi + 8], rsi
+    mov  [rdi + 16], rcx
+    ret
+.ai1_i:
+    mov  qword [rdi], T_INT
+    mov  [rdi + 8], rdx
+.ai1_r:
     ret
 
 ; .q_pktext  rbx = H, rdi = value slot -> rsi/rcx = the key's text (error for NULL)
@@ -2069,6 +2215,8 @@
     mov  rax, [rdi]
     cmp  rax, T_INT
     je   .pt_int
+    cmp  rax, T_DIG
+    jae  .pt_dig
     cmp  rax, T_TEXT
     jne  .pt_null
     mov  rsi, [rdi + 8]                 ; fold '' into Q_PKB (longer than 1090: counted, not kept;
@@ -2100,6 +2248,27 @@
 .pt_int:
     mov  rax, [rdi + 8]
     jmp  .q_itoa
+.pt_dig:                                ; past 64 bits: the digits ('-' first into Q_PKB)
+    mov  rsi, [rdi + 8]
+    mov  rcx, [rdi + 16]
+    cmp  rax, T_NDIG
+    jne  .pt_dr
+    push rdi
+    push rcx
+    lea  rdi, [rbx + Q_PKB]
+    mov  byte [rdi], '-'
+    inc  rdi
+    cmp  rcx, 1089                      ; longer: counted, not kept (refused as too long)
+    jbe  .pt_dc
+    mov  ecx, 1089
+.pt_dc:
+    rep  movsb
+    pop  rcx
+    pop  rdi
+    inc  rcx
+    lea  rsi, [rbx + Q_PKB]
+.pt_dr:
+    ret
 .pt_null:
     mov  esi, 0
     mov  ecx, 0
@@ -2731,11 +2900,20 @@
     mov  rsi, [rdi + 8]
     mov  rcx, [rdi + 16]
     push rdi
-    call .q_text_int
+    call .q_text_num
     pop  rdi
-    jnc  .af_n
+    cmp  eax, 1
+    je   .af_i
+    cmp  eax, 2
+    jne  .af_n
+    lea  rax, [r8 + T_DIG]              ; past 64 bits: the digits, exact
+    mov  [rdi], rax
+    mov  [rdi + 8], rsi
+    mov  [rdi + 16], rcx
+    jmp  .af_n
+.af_i:
     mov  qword [rdi], T_INT
-    mov  [rdi + 8], rax
+    mov  [rdi + 8], rdx
 .af_n:
     inc  r12d
     jmp  .af_l
@@ -2837,9 +3015,16 @@
     pop  r13
     pop  r12
 .nr_have:
+    mov  rcx, 0x8000000000000000        ; one past 2^63 - 1: none left (no wrap to negative rowids)
+    cmp  rax, rcx
+    je   .nr_full
     lea  rcx, [rax + 1]
     mov  [rbx + Q_RID], rcx
     ret
+.nr_full:
+    lea  rsi, [.q_e_ridfull]
+    mov  rdx, 0
+    jmp  .q_fail
 
 ; .q_refhex  rbx = H, rdi = value slot of the REFERENCES column -> rax = 16 hex (Q_REFH) or 0
 ;   the parent row's phi address: phi_tau("u/<value>")
@@ -2849,6 +3034,12 @@
     push rdi
     call .q_pktext                      ; rsi/rcx
     pop  rdi
+    mov  eax, [rbx + Q_REFC]            ; "u/<value>" longer than a key can be: no parent (as the C build)
+    imul rax, rax, C_SZ
+    mov  rdx, [rbx + Q_COLS + rax + 32]
+    lea  rdx, [rdx + rcx + 1]
+    cmp  rdx, 1024
+    ja   .rh_no
     mov  rdx, rsi
     mov  r8, rcx
     mov  eax, [rbx + Q_REFC]
@@ -3158,8 +3349,20 @@
 .se_rawsk:                              ; the rest of the statement: nothing can match
     cmp  qword [rbx + Q_TTYP], 0
     je   .se_rawe
+    cmp  qword [rbx + Q_TTYP], 2        ; a number is still read (one past 2^4095 is an error, as in C)
+    jne  .se_rawnx
+    mov  rsi, [rbx + Q_TOK]
+    mov  rcx, [rbx + Q_TLEN]
+    call .q_text_num
+    test eax, eax
+    jz   .se_rawhuge
+.se_rawnx:
     call .q_next
     jmp  .se_rawsk
+.se_rawhuge:
+    lea  rsi, [.q_e_huge]
+    mov  rdx, 0
+    jmp  .q_fail
 .se_rawe:
     cmp  dword [rbx + Q_SELN], -1
     je   .se_cnt
@@ -3474,6 +3677,14 @@
     mov  rax, [rbx + Q_SREC]
     mov  [r12 + ST_SREC], rax
     mov  qword [r12 + ST_LANE], 1
+    mov  byte [r12 + ST_LAFF], 0
+    mov  eax, [rbx + Q_PK]
+    cmp  eax, -1
+    je   .pc_r
+    imul rax, rax, C_SZ
+    test qword [rbx + Q_COLS + rax + 16], 1
+    jz   .pc_r
+    mov  byte [r12 + ST_LAFF], 1
 .pc_r:
     pop  r13
     pop  r12
@@ -3779,7 +3990,16 @@
     mov  qword [r12 + ST_KIND], 1
     mov  rax, [r12 + ST_LPAR]
     imul rax, rax, V_SZ
-    lea  rdi, [r12 + ST_BIND + rax]
+    lea  rsi, [r12 + ST_BIND + rax]
+    lea  rdi, [rbx + Q_WVAL]            ; a copy: an INTEGER key takes the bound text's affinity
+    mov  ecx, V_SZ
+    rep  movsb
+    lea  rdi, [rbx + Q_WVAL]
+    cmp  byte [r12 + ST_LAFF], 0
+    je   .pl_kt
+    call .q_aff_int
+    lea  rdi, [rbx + Q_WVAL]
+.pl_kt:
     call .q_pktext
     test rsi, rsi
     jz   .pl_yes                        ; NULL: no row
@@ -4194,16 +4414,21 @@
     jz   .ct_null
     cmp  byte [rax], '"'
     je   .ct_text
+    mov  rsi, rax
+    mov  rcx, rdx
 .ct_num:                                ; a number: real if it has . e E
-    mov  cl, [rax]
-    cmp  cl, '.'
+    mov  r8b, [rax]
+    cmp  r8b, '.'
     je   .ct_real
-    or   cl, 0x20
-    cmp  cl, 'e'
+    or   r8b, 0x20
+    cmp  r8b, 'e'
     je   .ct_real
     inc  rax
     dec  rdx
     jnz  .ct_num
+    call .q_text_num                    ; past 64 bits: its exact digits, as TEXT (as the C build)
+    cmp  eax, 2
+    je   .ct_text
 .ct_int:
     mov  eax, 1
     ret
@@ -4242,21 +4467,35 @@
     jne  .pci_l
     mov  r8d, 1
     inc  rsi
-.pci_l:
+.pci_l:                                 ; past 64 bits: held at the end of the range (as strtoll)
     cmp  rsi, r9
     jae  .pci_s
     movzx ecx, byte [rsi]
     sub  ecx, '0'
     cmp  ecx, 9
     ja   .pci_s
-    imul rax, rax, 10
-    add  rax, rcx
+    mov  rdx, 922337203685477580        ; 2^63 / 10
+    cmp  rax, rdx
+    ja   .pci_sat
+    lea  rax, [rax + rax*4]
+    lea  rax, [rcx + rax*2]
+    mov  rdx, 0x8000000000000000
+    cmp  rax, rdx
+    ja   .pci_sat
     inc  rsi
     jmp  .pci_l
+.pci_sat:
+    mov  rax, 0x8000000000000000
 .pci_s:
     test r8d, r8d
-    jz   .pci_r
-    neg  rax
+    jz   .pci_p
+    neg  rax                            ; 2^63 -> the smallest
+    ret
+.pci_p:
+    mov  rdx, 0x8000000000000000
+    cmp  rax, rdx
+    jb   .pci_r
+    mov  rax, 0x7FFFFFFFFFFFFFFF
 .pci_r:
     ret
 .pci_0:
@@ -4559,6 +4798,22 @@
 .q_e_expected db 'expected ',0
 .q_e_name     db 'expected a name',0
 .q_e_value    db 'expected a value (number, text or NULL)',0
+.q_e_huge     db 'integer literal past 4096 bits',0
+.q_e_ridfull  db 'no rowid after 9223372036854775807: give the key',0
+; 2^4095 in decimal (1233 digits): integers are exact below it, as in the C build
+.q_p4095      db '5221944407065762533458763553583121912899821245236918901921167416419769539857787284244134059674987791'
+              db '7044505335721963141899378671909289680363161804392568263897297848827185499917018079506719185915721403'
+              db '5005927973113188159419698856372836167342172293308748403954352901852035642024370059304557233988891799'
+              db '0145033434694884408938929734528150951304702997897267164117346515133482215295125079861999338571077708'
+              db '4691777994264574315911895721724836704390593631974823755009452067450420853083754683416692527551648604'
+              db '4134775384991808184705966507606898412918594045916828375610659246423184062775112999150206172392431297'
+              db '8372460973085119032529566228054128659176900438043110514171350988491011565845088390033375977425399608'
+              db '1820968514268756239200745357956772999139525669980577589713555341556704529213644213989577742489147716'
+              db '1767258532611634530697452993846501061481697843891439474220308003706472837459911525285821188577408160'
+              db '6903155229514580684633541714282203652239499859508907328817366119251336265299498979980453997346008873'
+              db '1240885922493372782962508916453523655971658277540378411092328587318664844245640976015872850122046330'
+              db '8455437074192539205964902261490928669488824051563042951500651206733594863336608245755565801460390869'
+              db '016718045121902354170201577095168'
 .q_e_full     db 'out of memory',0
 .q_e_notable  db 'no such table: ',0
 .q_e_nocol    db 'no such column',0

@@ -115,6 +115,19 @@ Expressions: literals, columns, `+ - * / % ||`, `= == != <> < <= > >=`, `AND OR 
 
 Behaviour follows SQLite where it is cheap to: column type affinity (`INTEGER` columns turn `'45'` into `45`, `REAL` keeps `1.0`), three-valued NULL logic, integer division, NULL on divide by zero, auto-assigned integer primary keys, select-list aliases usable in `WHERE`/`GROUP BY`/`HAVING`/`ORDER BY`, plain scans come out in primary-key order, `GROUP BY` output sorted by the group terms. A multi-row `INSERT` checks every row before writing any.
 
+### Exact integers (no wrap, no early conversion)
+
+An integer stays a plain 64-bit value while it fits. When an add, subtract, multiply, negate or `ABS` carries out of the 64 bits, the value widens to exact limbs (two's complement 64-bit words, as few as hold it) instead of wrapping: `SELECT 9223372036854775807 + 1` is `9223372036854775808`, `4611686018427387904 * 4` is `18446744073709551616`, and a result that fits again narrows back to 64 bits. The exact range is |v| < 2⁴⁰⁹⁵ (4096 bits); a result past it is an `integer overflow` error and the statement writes nothing. A literal past it is an error too.
+
+- **Nothing converts on the way.** Add and subtract are add-with-carry chains over the limbs in use; multiply is shift-and-add and divide shift-and-subtract (no multiply instruction on the wide path); compares are exact, also against a `REAL` (`18446744073709551617 > 18446744073709551616.0` is true).
+- **It turns into something else only when asked.** Into decimal when it is shown or written into a row (double dabble: shifts and adds), so the row holds its exact digits and reads back as the same integer. Into a float only when a `REAL` is asked for: `AVG`, `TOTAL`, a `REAL` operand or a `REAL` column, rounded once, to nearest.
+- **`SUM` carries lazily.** Integers add into a 128-bit running sum (the carry goes to the next word and stays there); wider values add their words as they stand, and the carry ripples only as far as it goes. The total is put together once, at the end. A sum never overflows into a float or an error while the total itself is in range.
+- **Everywhere a value goes:** `typeof` says `integer`; `ORDER BY`, `MIN`/`MAX`, `GROUP BY`, `DISTINCT` and hash joins see the exact value; `INTEGER`/`NUMERIC` columns take `'000340282366920938463463374607431768211456'` as the number; a primary key past 64 bits is a text key made of its digits; `WHERE pk = '00012'` finds row 12 (the key column's affinity, as SQLite). Through `hdgl_column_*` and the sqlite3 API such a value reports `TEXT` with its exact digits (the 64-bit calls hold it at the end of their range, the double call gives the nearest double).
+- **Rowids never wrap either:** with a row at 9223372036854775807, an `INSERT` that needs a new rowid is an error ("give the key") instead of handing out a negative one.
+- **Cost:** the 64-bit path is unchanged (one overflow flag check). On the wide path, `SUM` over 200 k values of ~100 bits takes 5.6 ms against 3.6 ms for 64-bit values, and `SUM(b * 3 + 1)` 40 ms against 10 ms.
+
+`make test-sql` checks the exact path against itself on 300 random pairs up to 600 digits a side (`(a*b)/b = a`, `(a/b)*b + a%b = a`, `(a+b)-b = a`, `-(-a) = a`), plus the cases above. The asm build keeps such an integer as its digits (no arithmetic there) and writes the same bytes as the C build.
+
 ### Planner
 
 | Query shape | What runs |
@@ -231,15 +244,15 @@ make clean
 
 | Workload | SQLite 3.45.1 | HDGL-SQL v0.3 (signs on) | |
 |----------|---------------|---------------|--|
-| `INSERT`, 100 rows per statement (SQL text) | 668 k rows/s | 1.04 M rows/s | **HDGL 1.6×** |
-| `SELECT name, age FROM users WHERE id = ?`, prepared | 649 k q/s | 1.43 M q/s | **HDGL 2.2×** |
-| same, SQL text each call | 291 k q/s | 476 k q/s | **HDGL 1.6×** |
-| `UPDATE users SET age = age + 1 WHERE id = ?`, prepared | 69 k q/s | 267 k q/s | **HDGL 3.9×** |
-| `COUNT/AVG ... WHERE age > ? AND city = ?` over 100 k rows | 5.8 ms | 1.5 ms | **HDGL 3.9×** |
-| 300 k-row join on primary key + `GROUP BY` | 208 ms | 60 ms | **HDGL 3.5×** |
-| one `UPDATE` by key, then the scan above, repeated | 5.4 ms per pair | 1.5 ms per pair | **HDGL 3.7×** |
+| `INSERT`, 100 rows per statement (SQL text) | 705 k rows/s | 988 k rows/s | **HDGL 1.4×** |
+| `SELECT name, age FROM users WHERE id = ?`, prepared | 691 k q/s | 1.47 M q/s | **HDGL 2.1×** |
+| same, SQL text each call | 281 k q/s | 517 k q/s | **HDGL 1.8×** |
+| `UPDATE users SET age = age + 1 WHERE id = ?`, prepared | 71 k q/s | 270 k q/s | **HDGL 3.8×** |
+| `COUNT/AVG ... WHERE age > ? AND city = ?` over 100 k rows | 5.6 ms | 1.5 ms | **HDGL 3.7×** |
+| 300 k-row join on primary key + `GROUP BY` | 214 ms | 62 ms | **HDGL 3.5×** |
+| one `UPDATE` by key, then the scan above, repeated | 4.9 ms per pair | 1.6 ms per pair | **HDGL 3.1×** |
 
-(Median of 3 runs, `taskset -c 2`, Xeon @ 2.1 GHz VM, with the ℤ[φ] sign per statement.)
+(Median of 3 runs, `taskset -c 2`, Xeon @ 2.1 GHz VM, with the ℤ[φ] sign per statement and exact integers. The HDGL side measured level with the build before exact integers in an A/B on the same VM; the ratios move with the SQLite side's run-to-run spread.)
 
 Plainly: key reads and writes are one hash probe plus an appended frame, and one sign per statement. Scans and joins read column snapshots kept current from the store's change log. Inserts skip the parser for plain literals. What this does not show: the first scan of a table after opening (or after a very large batch of changes) builds its snapshot, which costs about one ordinary row-by-row scan; and snapshots take memory (about 32 bytes per column per row, plus the text).
 
@@ -284,6 +297,7 @@ The asm SQL subset, plainly:
 - `SELECT * | COUNT(*) | col, ... FROM t [WHERE col = value]`, rows in key order
 - `UPDATE t SET col = value, ... [WHERE col = value]` (not the primary key), `DELETE FROM t [WHERE col = value]`
 - `BEGIN` / `COMMIT` (one sign), `;`-separated statements, integers, `'text'`, `NULL`
+- Integers past 64 bits (up to |v| < 2⁴⁰⁹⁵, as in C) are kept as their digits, leading zeros off, and written as them: the same row bytes as the C build, no wrap. An `INTEGER` column takes `'-0001234...'` text as that number; `WHERE` on an `INTEGER` column gives a bound text the same affinity. `hz_column_type` reports such a value as text (3), as the C API does.
 - Not in asm: real numbers, expressions, `ORDER BY`/`GROUP BY`/joins, other operators, `HISTORY`, tables read without `CREATE TABLE`. Those stay in the C build, which reads every database the asm build writes. Table names are matched as written (the C build ignores case).
 - The metal build keeps 8 strands of 4 MiB each and has no free(): memory comes from one arena until `sql close`.
 
