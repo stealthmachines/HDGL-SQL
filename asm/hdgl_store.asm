@@ -53,7 +53,7 @@
 %define H_LEN       6240    ; u64[64] strand lengths on disk
 %define H_DIR       6752    ; store directory (512)
 %define H_PATH      7264    ; scratch path (600)
-%define H_SIZE      8192
+%define H_SIZE      20480               ; + the SQL context (hdgl_sql.asm) at 8192
 
 ; chain (64 bytes): substrate a b s steps, part[4], np, len
 %define C_A 0
@@ -97,7 +97,28 @@ hz_clock_ms:    dq 0                    ; nonzero: use this time (tests)
 section .rodata
 %endif
 
+%ifdef HZ_METAL
+; ════════════════════════════════════════════════════════════════════════════
+; metal build: a module of its own, loaded from the disk on the first "sql"
+;   nasm -f bin -D HZ_METAL hdgl_store.asm -o hdgl_store.bin  (at LBA 2048)
+; The runtime fills a vector with its own routines before the first call.
+; ════════════════════════════════════════════════════════════════════════════
+%define HZ_CODE     0xF00000
+%define HZ_VEC      0xEFF000            ; com1_send, disk_read, disk_write, disk_flush
+%define V_SEND      qword [HZ_VEC + 0]
+%define V_READ      qword [HZ_VEC + 8]
+%define V_WRITE     qword [HZ_VEC + 16]
+%define V_FLUSH     qword [HZ_VEC + 24]
+[BITS 64]
+[ORG HZ_CODE]
+%endif
+
 hz_core:                                ; scope for every .hz_ label below
+%ifdef HZ_METAL
+.hz_head         db 'HSQL'              ; +0 magic
+                 dd (hz_end - hz_core + 511) / 512   ; +4 sectors
+                 jmp  near .hz_shell    ; +8 the entry: rsi = command line -> eax
+%endif
 .hz_magic        db 'HDGLSEAL'
 .hz_sname        db 'seal.hdgl',0
 .hz_names        db 'point',0,0,0,0,0,0,0,'line',0,0,0,0,0,0,0,0,'triangle',0,0,0,0
@@ -113,8 +134,6 @@ align 8
 
 %ifndef HZ_METAL
 section .text
-%else
-[BITS 64]
 %endif
 
 ; ════════════════════════════════════════════════════════════════════════════
@@ -2257,6 +2276,7 @@ section .text
     pop  rbx
     ret
 
+%include "hdgl_sql.asm"
 
 %ifdef HZ_METAL
 ; ════════════════════════════════════════════════════════════════════════════
@@ -2410,7 +2430,7 @@ section .text
     push rdi
     mov  cl, 1
     mov  rdi, HZ_BOUNCE
-    call runtime_entry.disk_read
+    call V_READ
     pop  rdi
     pop  rcx
     ret
@@ -2420,7 +2440,7 @@ section .text
     push rsi
     mov  cl, 1
     mov  rsi, HZ_BOUNCE
-    call runtime_entry.disk_write
+    call V_WRITE
     pop  rsi
     pop  rcx
     ret
@@ -2613,7 +2633,7 @@ section .text
     mov  rdx, rax
     mov  edi, HZ_LBA
     call .hz_disk_put
-    call runtime_entry.disk_flush
+    call V_FLUSH
     mov  eax, 0
     ret
 
@@ -2640,7 +2660,7 @@ section .text
     mov  al, [rsi]
     test al, al
     jz   .ps_d
-    call runtime_entry.com1_send
+    call V_SEND
     inc  rsi
     jmp  .ps_l
 .ps_d:
@@ -2655,7 +2675,7 @@ section .text
     test rcx, rcx
     jz   .pn_d
     mov  al, [rsi]
-    call runtime_entry.com1_send
+    call V_SEND
     inc  rsi
     dec  rcx
     jmp  .pn_l
@@ -2667,9 +2687,9 @@ section .text
 .hz_crlf:
     push rax
     mov  al, 13
-    call runtime_entry.com1_send
+    call V_SEND
     mov  al, 10
-    call runtime_entry.com1_send
+    call V_SEND
     pop  rax
     ret
 .hz_putdec:                             ; rax = unsigned
@@ -2770,17 +2790,9 @@ section .text
 .hz_m_unsealed db 'store: open without a seal',13,10,0
 .hz_m_rows   db '  live rows ',0
 .hz_m_strand db '  strand bytes',0
-.hz_m_noload db 'sql: store code not loaded (boot by LBA: the runtime is 64 sectors)',13,10,0
 .hz_m_nosecret db 'sql: open needs a secret',13,10,0
 .hz_open_flag db 0
-.hz_tail_magic dd 0x4C515348            ; 'HSQL': present only if the whole runtime was loaded
 
-
-; .hz_sql_exec  rdi = H, rsi = statement text      (SQL in asm: below)
-.hz_sql_exec:
-    lea  rsi, [.hz_m_usage]
-    call .hz_puts
-    ret
 
 ; .hz_shell  rsi = the command line -> eax 1 handled / 0 not ours
 .hz_shell:
@@ -2791,12 +2803,6 @@ section .text
     lea  rdi, [.hz_s_sql]
     call .hz_is
     jne  .sh_not
-    cmp  dword [.hz_tail_magic], 0x4C515348
-    je   .sh_loaded
-    lea  rsi, [.hz_m_noload]
-    call .hz_puts
-    jmp  .sh_yes
-.sh_loaded:
     add  rsi, rcx
     call .hz_word
     test rcx, rcx
@@ -2996,7 +3002,7 @@ section .text
     cmp  r12d, [rbx + H_N]
     jae  .sh_sld
     mov  al, ' '
-    call runtime_entry.com1_send
+    call V_SEND
     mov  rax, [rbx + H_LEN + r12*8]
     call .hz_putdec
     inc  r12d
@@ -3033,6 +3039,7 @@ section .text
     pop  r12
     pop  rbx
     ret
+hz_end:
 %endif
 %ifndef HZ_METAL
 ; ════════════════════════════════════════════════════════════════════════════
@@ -3406,7 +3413,7 @@ section .text
 
 ; ── exported entry points (System V) ───────────────────────────────────────
 global hz_open, hz_close, hz_put, hz_del, hz_get, hz_begin, hz_end, hz_flush
-global hz_state, hz_live, hz_each, hz_phi_tau, hz_record_key, hz_record_json
+global hz_state, hz_live, hz_each, hz_phi_tau, hz_record_key, hz_record_json, hz_sql
 
 ; void *hz_open(const char *dir, const char *secret, size_t slen, uint32_t strands)
 hz_open:
@@ -3544,6 +3551,7 @@ hz_state:   jmp  hz_core.hz_state
 hz_live:    jmp  hz_core.hz_live
 hz_each:    jmp  hz_core.hz_each
 hz_phi_tau: jmp  hz_core.hz_phi_tau
+hz_sql:     jmp  hz_core.hz_sql_exec    ; int hz_sql(void *h, const char *text): rows to stdout
 ; record accessors for C callers
 hz_record_key:                          ; rdi = record -> rax key (NUL-terminated)
     mov  rax, [rdi + R_KEY]

@@ -996,6 +996,7 @@ struct hdgl_db {
     int changes;
     val *params; int nparams;     /* bindings of the prepared statement now running */
     unsigned gen;                 /* bumps on CREATE/DROP: cached plans rebuild */
+    int intx;                     /* inside BEGIN ... COMMIT (one batch, one seal) */
 };
 
 static schema *find_schema(hdgl_db *db, const char *name) {
@@ -1102,6 +1103,7 @@ int hdgl_wrap(zchg_store_t *store, hdgl_db **out) {
 void hdgl_close(hdgl_db *db) {
     if (!db) return;
     while (db->schemas) { schema *n = db->schemas->next; free_schema(db->schemas); db->schemas = n; }
+    if (db->intx) { zchg_store_batch_end(db->store); db->intx = 0; }   /* an open BEGIN is committed */
     if (db->owns) { zchg_store_flush(db->store); zchg_store_close(db->store); }
     free(db->secret);
     free(db);
@@ -2980,6 +2982,48 @@ static int update_row(ctx *c) {
     return 0;
 }
 
+/* Rows an UPDATE, DELETE or DROP writes go out in key order, the order the asm
+ * build (asm/hdgl_sql.asm) also uses, so both leave the same frames in the same
+ * order: integer keys first by value, then text keys by bytes (shorter first). */
+static int key_int(const char *s, size_t n, long long *v) {
+    size_t i = 0;
+    if (!n || n > 18) return 0;
+    if (s[0] == '-') { i = 1; if (n == 1) return 0; }
+    for (; i < n; i++) if (s[i] < '0' || s[i] > '9') return 0;
+    *v = strtoll(s, NULL, 10);
+    return 1;
+}
+static int key_order(const void *pa, const void *pb) {
+    const char *a = strchr(*(char *const *)pa, '/'), *b = strchr(*(char *const *)pb, '/');
+    a = a ? a + 1 : *(char *const *)pa; b = b ? b + 1 : *(char *const *)pb;
+    size_t na = strlen(a), nb = strlen(b);
+    long long va, vb;
+    int ia = key_int(a, na, &va), ib = key_int(b, nb, &vb);
+    if (ia != ib) return ia ? -1 : 1;
+    if (ia && va != vb) return va < vb ? -1 : 1;
+    int c = memcmp(a, b, na < nb ? na : nb);
+    if (c) return c;
+    return na < nb ? -1 : na > nb;
+}
+/* pending rows of an UPDATE/DELETE, put in key order (all four lists together) */
+static void pend_sort(ctx *c) {
+    size_t n = c->npend;
+    if (n < 2) return;
+    size_t *perm = (size_t *)malloc(n * sizeof(size_t));
+    char **o = (char **)malloc(n * 4 * sizeof(char *));
+    if (!perm || !o) abort();
+    for (size_t i = 0; i < n; i++) perm[i] = i;
+    for (size_t gap = n / 2; gap > 0; gap /= 2)          /* shell sort of a permutation */
+        for (size_t i = gap; i < n; i++) {
+            size_t t = perm[i], j = i;
+            while (j >= gap && key_order(&c->pk_old[perm[j - gap]], &c->pk_old[t]) > 0) { perm[j] = perm[j - gap]; j -= gap; }
+            perm[j] = t;
+        }
+    for (size_t i = 0; i < n; i++) { o[i] = c->pk_old[perm[i]]; o[n + i] = c->pk_new[perm[i]]; o[2 * n + i] = c->pj[perm[i]]; o[3 * n + i] = c->pref[perm[i]]; }
+    for (size_t i = 0; i < n; i++) { c->pk_old[i] = o[i]; c->pk_new[i] = o[n + i]; c->pj[i] = o[2 * n + i]; c->pref[i] = o[3 * n + i]; }
+    free(perm); free(o);
+}
+
 static int exec_update_delete(hdgl_db *db, stmt *s, char **err) {
     ctx C; memset(&C, 0, sizeof C);
     ctx *c = &C;
@@ -3021,11 +3065,13 @@ static int exec_update_delete(hdgl_db *db, stmt *s, char **err) {
         }
     }
     if (!c->err) {
+        pend_sort(c);
         for (size_t i = 0; i < c->npend; i++) {
             int prc;
-            if (s->kind == S_DELETE) prc = zchg_store_delete(db->store, c->pk_old[i]);
+            if (s->kind == S_DELETE) { prc = zchg_store_delete(db->store, c->pk_old[i]); sc->rowid_known = 0; }
             else {
                 if (strcmp(c->pk_old[i], c->pk_new[i])) {
+                    sc->rowid_known = 0;      /* the largest rowid may have gone: next one is max + 1 again, as in SQLite */
                     zchg_store_record_t *still = zchg_store_get(db->store, c->pk_old[i]);
                     int reused = 0;
                     for (size_t q = 0; q < i; q++) if (!strcmp(c->pk_new[q], c->pk_old[i])) reused = 1;
@@ -3091,6 +3137,7 @@ static int exec_drop(hdgl_db *db, stmt *s, char **err) {
     }
     keylist kl = { 0 };
     zchg_store_scan_type(db->store, sc->name, keys_cb, &kl);
+    if (kl.n > 1) qsort(kl.k, kl.n, sizeof(char *), key_order);
     for (size_t i = 0; i < kl.n; i++) { zchg_store_delete(db->store, kl.k[i]); free(kl.k[i]); }
     free(kl.k);
     char *key = make_key(SCHEMA_TYPE, sc->name);
@@ -3115,8 +3162,13 @@ static int run_stmt(hdgl_db *db, stmt *s, arena *run, hdgl_callback cb, void *us
     case S_UPDATE: case S_DELETE: zchg_store_batch_begin(db->store); rc = exec_update_delete(db, s, err); zchg_store_batch_end(db->store); break;
     case S_CREATE: rc = exec_create(db, s, err); break;
     case S_DROP: zchg_store_batch_begin(db->store); rc = exec_drop(db, s, err); zchg_store_batch_end(db->store); break;
-    case S_BEGIN: break;
-    case S_COMMIT: zchg_store_flush(db->store); break;
+    /* BEGIN ... COMMIT is one sealed unit: the seal is written once, at COMMIT,
+     * so after a crash either every statement in it shows or none does */
+    case S_BEGIN: if (!db->intx) { zchg_store_batch_begin(db->store); db->intx = 1; } break;
+    case S_COMMIT:
+        if (db->intx) { db->intx = 0; if (zchg_store_batch_end(db->store) != ZCHG_OK) { *err = xstrdup("store write failed"); rc = HDGL_ERROR; } }
+        else zchg_store_flush(db->store);
+        break;
     case S_ROLLBACK: *err = xstrdup("ROLLBACK is not supported: frames are appended as they are written"); rc = HDGL_ERROR; break;
     }
     return rc;

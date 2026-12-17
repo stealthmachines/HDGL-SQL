@@ -1,0 +1,2689 @@
+; ============================================================================
+; hdgl_sql.asm  —  the SQL words of HDGL-SQL v0.3, hand-written x86-64 (NASM)
+;
+; Included by hdgl_store.asm (same scope, both builds). It reads and writes
+; the same records the C front end (src/hdgl_sql.c) does, so a database made
+; by either is read by the other:
+;   table schema   key "__schema/<t>", type "__schema",
+;                  json {"name":"<t>","sql":"<the CREATE TABLE text>"}
+;   row            key "<t>/<pk>", type "<t>", json {"col":value,...} in
+;                  schema column order, lattice parent from REFERENCES
+;
+;   CREATE TABLE [IF NOT EXISTS] t (col [type] [PRIMARY KEY] [NOT NULL]
+;                [DEFAULT v] [REFERENCES u], ..., [PRIMARY KEY (col)])
+;   DROP TABLE [IF EXISTS] t
+;   INSERT [OR REPLACE | OR IGNORE] INTO t [(cols)] VALUES (...), (...)
+;   SELECT * | COUNT(*) | col, ... FROM t [WHERE col = v]
+;   UPDATE t SET col = v, ... [WHERE col = v]
+;   DELETE FROM t [WHERE col = v]
+;   BEGIN / COMMIT
+; Values: integers, 'text' ('' for a quote), NULL. Plain SELECTs list rows
+; by primary key (numbers in number order). Each statement is one seal.
+; Not here (the C build has them): expressions, joins, grouping, ordering
+; words, LIMIT, real numbers.
+; ============================================================================
+
+; context block, in the state block at H + Q
+%define Q          8192
+%define Q_P        (Q + 0)      ; cursor
+%define Q_TOK      (Q + 8)      ; token start
+%define Q_TLEN     (Q + 16)
+%define Q_TTYP     (Q + 24)     ; 0 end, 1 word, 2 number, 3 'text', 4 mark
+%define Q_NCOL     (Q + 32)
+%define Q_PK       (Q + 36)     ; primary key column, -1 = rowid
+%define Q_TNAME    (Q + 40)
+%define Q_TNLEN    (Q + 48)
+%define Q_REFC     (Q + 56)     ; REFERENCES column, -1 = none
+%define Q_COLS     (Q + 64)     ; 16 x 48: name, len, flags, reft, reftlen, default slot index
+%define C_SZ       48
+%define Q_VALS     (Q + 832)    ; 16 x 24: type, ptr / int, len
+%define V_SZ       24
+%define Q_MASK     (Q + 1216)   ; columns given (bits)
+%define Q_WCOL     (Q + 1224)   ; WHERE column, -1 = none
+%define Q_WVAL     (Q + 1232)   ; WHERE value (24)
+%define Q_SCB      (Q + 1256)   ; schema text buffer
+%define Q_SCBCAP   (Q + 1264)
+%define Q_JB       (Q + 1272)   ; json being built
+%define Q_JCAP     (Q + 1280)
+%define Q_JLEN     (Q + 1288)
+%define Q_ROWS     (Q + 1296)   ; record* collected
+%define Q_RCAP     (Q + 1304)
+%define Q_RN       (Q + 1312)
+%define Q_ERR      (Q + 1320)
+%define Q_RET      (Q + 1328)   ; rsp to unwind to on an error
+%define Q_SELN     (Q + 1336)   ; selected columns (-1 = COUNT(*))
+%define Q_SELC     (Q + 1344)   ; 16 x 4
+%define Q_RID      (Q + 1408)   ; next rowid (0 = not known yet)
+%define Q_CONF     (Q + 1416)   ; 0 error, 1 replace, 2 ignore
+%define Q_STMT     (Q + 1424)   ; statement start (CREATE text)
+%define Q_KEY      (Q + 1432)   ; key buffer (1100)
+%define Q_TMP      (Q + 2540)   ; small text (64)
+%define Q_DEF      (Q + 2608)   ; 16 x 24 default values
+%define Q_REFH     (Q + 2992)   ; 17
+%define Q_OB       (Q + 3016)   ; hosted output buffer
+%define Q_OLEN     (Q + 3024)
+%define Q_INB      (Q + 3032)   ; in a BEGIN ... COMMIT
+%define Q_RID0     (Q + 3040)   ; next rowid when the statement began
+%define Q_DEPTH    (Q + 3048)   ; statement depth when the statement began
+%define Q_TZ       (Q + 3056)   ; the table name, NUL-terminated (32)
+%define Q_PHIS     (Q + 3088)   ; phi of each row of this INSERT (512)
+%define Q_NPH      (Q + 7184)
+%define Q_PKB      (Q + 7192)   ; primary key text, '' folded (1104)
+%define Q_REFP     (Q + 8296)   ; the row's lattice parent (16 hex) or 0
+%define Q_RIDK     (Q + 8304)   ; byte: Q_RID known (it can be 0 or below)
+%define Q_RID0K    (Q + 8305)   ; byte: Q_RID0 known
+%define Q_WROTE    (Q + 8306)
+%define Q_NOSORT   (Q + 8307)   ; byte: COUNT(*) needs no key order
+%define Q_SZ       8312
+%define Q_PHMAX    512
+%ifndef SYS_write
+%define SYS_write  1
+%endif
+
+; value types
+%define T_NONE 0
+%define T_NULL 1
+%define T_INT  2
+%define T_TEXT 3
+
+; ── output ─────────────────────────────────────────────────────────────────
+; .q_out  rdi = H, rsi = bytes, rcx = n
+.q_out:
+%ifdef HZ_METAL
+    jmp  .hz_putn
+%else
+    push rbx
+    push r12
+    push r13
+    mov  rbx, rdi
+    mov  r12, rsi
+    mov  r13, rcx
+    mov  rax, [rbx + Q_OLEN]
+    add  rax, r13
+    cmp  rax, 65536
+    jbe  .qo_fit
+    mov  rdi, rbx
+    call .q_flush_out
+    cmp  r13, 65536
+    jbe  .qo_fit
+    mov  eax, SYS_write                 ; bigger than the buffer: straight out
+    mov  edi, 1
+    mov  rsi, r12
+    mov  rdx, r13
+    syscall
+    jmp  .qo_r
+.qo_fit:
+    mov  rdi, [rbx + Q_OB]
+    add  rdi, [rbx + Q_OLEN]
+    mov  rsi, r12
+    mov  rcx, r13
+    rep  movsb
+    add  [rbx + Q_OLEN], r13
+.qo_r:
+    pop  r13
+    pop  r12
+    pop  rbx
+    ret
+.q_flush_out:
+    push rbx
+    mov  rbx, rdi
+    mov  rsi, [rbx + Q_OB]
+    mov  rdx, [rbx + Q_OLEN]
+.qf_l:
+    test rdx, rdx
+    jz   .qf_d
+    mov  eax, SYS_write
+    mov  edi, 1
+    push rsi
+    push rdx
+    syscall
+    pop  rdx
+    pop  rsi
+    test rax, rax
+    jle  .qf_d
+    add  rsi, rax
+    sub  rdx, rax
+    jmp  .qf_l
+.qf_d:
+    mov  qword [rbx + Q_OLEN], 0
+    pop  rbx
+    ret
+%endif
+.q_outc:                                ; rdi = H, al = byte
+    push rax
+    mov  rsi, rsp
+    mov  ecx, 1
+    call .q_out
+    pop  rax
+    ret
+.q_nl:                                  ; end of a row
+%ifdef HZ_METAL
+    jmp  .hz_crlf
+%else
+    mov  al, 10
+    jmp  .q_outc
+%endif
+.q_outz:                                ; rdi = H, rsi = NUL-terminated
+    push rdi
+    push rsi
+    mov  rdi, rsi
+    mov  rsi, -1
+    call .hz_strnlen
+    mov  rcx, rax
+    pop  rsi
+    pop  rdi
+    jmp  .q_out
+
+; ── errors: unwind to the statement's start ────────────────────────────────
+; .q_fail  rbx = H, rsi = message (NUL-terminated); a second part in rdx/rcx (or 0)
+.q_fail:
+    mov  [rbx + Q_ERR], rsi
+    mov  [rbx + Q_TMP], rdx
+    mov  [rbx + Q_TMP + 8], rcx
+    mov  rsp, [rbx + Q_RET]
+    jmp  .sql_error
+
+; ── tokens ─────────────────────────────────────────────────────────────────
+; .q_next  rbx = H     the next token into Q_TOK / Q_TLEN / Q_TTYP
+.q_next:
+    mov  rsi, [rbx + Q_P]
+.qn_sp:
+    movzx eax, byte [rsi]
+    cmp  al, ' '
+    je   .qn_skip
+    cmp  al, 9
+    je   .qn_skip
+    cmp  al, 10
+    je   .qn_skip
+    cmp  al, 13
+    je   .qn_skip
+    jmp  .qn_go
+.qn_skip:
+    inc  rsi
+    jmp  .qn_sp
+.qn_go:
+    mov  [rbx + Q_TOK], rsi
+    mov  rdx, rsi
+    test al, al
+    jz   .qn_end
+    cmp  al, ';'
+    je   .qn_end
+    cmp  al, 0x27                       ; '
+    je   .qn_str
+    cmp  al, '-'
+    jne  .qn_nm
+    movzx ecx, byte [rsi + 1]
+    sub  ecx, '0'
+    cmp  ecx, 9
+    ja   .qn_mark
+    inc  rdx
+    jmp  .qn_dig
+.qn_nm:
+    mov  ecx, eax
+    sub  ecx, '0'
+    cmp  ecx, 9
+    jbe  .qn_dig
+    call .q_isword
+    jc   .qn_word
+.qn_mark:
+    inc  rdx
+    mov  qword [rbx + Q_TTYP], 4
+    jmp  .qn_set
+.qn_dig:
+    movzx ecx, byte [rdx]
+    sub  ecx, '0'
+    cmp  ecx, 9
+    ja   .qn_dd
+    inc  rdx
+    jmp  .qn_dig
+.qn_dd:
+    mov  qword [rbx + Q_TTYP], 2
+    movzx eax, byte [rdx]               ; 1.5 or 1e3: a real number
+    cmp  al, '.'
+    je   .qn_real
+    or   al, 0x20
+    cmp  al, 'e'
+    je   .qn_real
+    jmp  .qn_set
+.qn_word:
+    inc  rdx
+    movzx eax, byte [rdx]
+    call .q_isword
+    jc   .qn_word
+    mov  ecx, eax
+    sub  ecx, '0'
+    cmp  ecx, 9
+    jbe  .qn_word
+    mov  qword [rbx + Q_TTYP], 1
+    jmp  .qn_set
+.qn_str:
+    inc  rdx
+.qn_sl:
+    movzx eax, byte [rdx]
+    test al, al
+    jz   .qn_unterm
+    inc  rdx
+    cmp  al, 0x27
+    jne  .qn_sl
+    cmp  byte [rdx], 0x27               ; '' is a quote inside
+    jne  .qn_sd
+    inc  rdx
+    jmp  .qn_sl
+.qn_sd:
+    mov  qword [rbx + Q_TTYP], 3
+    jmp  .qn_set
+.qn_end:
+    mov  qword [rbx + Q_TTYP], 0
+.qn_set:
+    mov  rax, rdx
+    sub  rax, [rbx + Q_TOK]
+    mov  [rbx + Q_TLEN], rax
+    mov  [rbx + Q_P], rdx
+    ret
+.qn_unterm:
+    lea  rsi, [.q_e_unterm]
+    mov  rdx, 0
+    jmp  .q_fail
+.qn_real:
+    lea  rsi, [.q_e_real]
+    mov  rdx, 0
+    jmp  .q_fail
+
+.q_isword:                              ; al -> CF set for A-Z a-z _
+    push rax
+    cmp  al, '_'
+    je   .iw_y
+    or   al, 0x20
+    sub  al, 'a'
+    cmp  al, 26
+    jb   .iw_y
+    pop  rax
+    clc
+    ret
+.iw_y:
+    pop  rax
+    stc
+    ret
+
+; .q_kw  rbx = H, rdi = keyword (upper case, NUL-terminated) -> ZF set if the token is it
+.q_kw:
+    cmp  qword [rbx + Q_TTYP], 1
+    jne  .kw_r
+    mov  rsi, [rbx + Q_TOK]
+    mov  rcx, [rbx + Q_TLEN]
+.kw_l:
+    test rcx, rcx
+    jz   .kw_end
+    mov  al, [rsi]
+    cmp  al, 'a'
+    jb   .kw_u
+    cmp  al, 'z'
+    ja   .kw_u
+    sub  al, 32
+.kw_u:
+    cmp  al, [rdi]
+    jne  .kw_r
+    inc  rsi
+    inc  rdi
+    dec  rcx
+    jmp  .kw_l
+.kw_end:
+    cmp  byte [rdi], 0
+.kw_r:
+    ret
+
+; .q_want  rbx = H, rdi = keyword: it, then the next token; else an error
+.q_want:
+    push rdi
+    call .q_kw
+    pop  rdx
+    jne  .qw_no
+    jmp  .q_next
+.qw_no:
+    lea  rsi, [.q_e_expected]
+    mov  rcx, -1                        ; rdx = the word wanted
+    jmp  .q_fail
+
+; .q_mark  rbx = H, al = mark -> ZF set if the token is that mark
+.q_mark:
+    cmp  qword [rbx + Q_TTYP], 4
+    jne  .mk_r
+    mov  rsi, [rbx + Q_TOK]
+    cmp  [rsi], al
+.mk_r:
+    ret
+.q_wantm:                               ; al = mark: it, then the next token
+    push rax
+    call .q_mark
+    pop  rax
+    jne  .qwm_no
+    jmp  .q_next
+.qwm_no:
+    mov  [rbx + Q_TMP + 16], al
+    mov  byte [rbx + Q_TMP + 17], 0
+    lea  rdx, [rbx + Q_TMP + 16]
+    lea  rsi, [.q_e_expected]
+    mov  rcx, -1
+    jmp  .q_fail
+
+; .q_name  rbx = H -> rsi = word, rcx = length, then the next token (error if not a word)
+.q_name:
+    cmp  qword [rbx + Q_TTYP], 1
+    jne  .qnm_no
+    mov  rsi, [rbx + Q_TOK]
+    mov  rcx, [rbx + Q_TLEN]
+    push rsi
+    push rcx
+    call .q_next
+    pop  rcx
+    pop  rsi
+    ret
+.qnm_no:
+    lea  rsi, [.q_e_name]
+    mov  rdx, 0
+    jmp  .q_fail
+
+; .q_eq  rsi/rcx vs rdi/rdx, case-insensitive -> ZF
+.q_eq:
+    cmp  rcx, rdx
+    jne  .qe_r
+.qe_l:
+    test rcx, rcx
+    jz   .qe_r
+    mov  al, [rsi]
+    mov  ah, [rdi]
+    or   ax, 0x2020
+    cmp  al, ah
+    jne  .qe_r
+    inc  rsi
+    inc  rdi
+    dec  rcx
+    jmp  .qe_l
+.qe_r:
+    ret
+
+; .q_value  rbx = H, rdi = value slot     a literal: number, 'text' or NULL
+.q_value:
+    push r12
+    mov  r12, rdi
+    mov  rax, [rbx + Q_TTYP]
+    cmp  rax, 2
+    je   .qv_int
+    cmp  rax, 3
+    je   .qv_text
+    lea  rdi, [.q_k_null]
+    call .q_kw
+    jne  .qv_bad
+    mov  qword [r12], T_NULL
+    jmp  .qv_next
+.qv_int:
+    mov  rsi, [rbx + Q_TOK]
+    mov  rcx, [rbx + Q_TLEN]
+    call .q_atoi
+    mov  qword [r12], T_INT
+    mov  [r12 + 8], rax
+    jmp  .qv_next
+.qv_text:
+    mov  qword [r12], T_TEXT
+    mov  rax, [rbx + Q_TOK]
+    inc  rax
+    mov  [r12 + 8], rax                 ; inside the quotes ('' not yet folded)
+    mov  rax, [rbx + Q_TLEN]
+    sub  rax, 2
+    mov  [r12 + 16], rax
+.qv_next:
+    pop  r12
+    jmp  .q_next
+.qv_bad:
+    pop  r12
+    lea  rsi, [.q_e_value]
+    mov  rdx, 0
+    jmp  .q_fail
+
+; .q_atoi  rsi = digits (optional -), rcx = n -> rax
+.q_atoi:
+    mov  rax, 0
+    mov  r8d, 0
+    test rcx, rcx
+    jz   .ai_d
+    cmp  byte [rsi], '-'
+    jne  .ai_l
+    mov  r8d, 1
+    inc  rsi
+    dec  rcx
+.ai_l:
+    test rcx, rcx
+    jz   .ai_s
+    movzx edx, byte [rsi]
+    sub  edx, '0'
+    imul rax, rax, 10
+    add  rax, rdx
+    inc  rsi
+    dec  rcx
+    jmp  .ai_l
+.ai_s:
+    test r8d, r8d
+    jz   .ai_d
+    neg  rax
+.ai_d:
+    ret
+
+; .q_itoa  rax = signed -> rsi = text, rcx = length (in Q_TMP + 32)
+.q_itoa:
+    lea  rsi, [rbx + Q_TMP + 60]
+    mov  r8, rax
+    mov  r9, 10
+    test rax, rax
+    jns  .it_l
+    neg  rax
+.it_l:
+    mov  edx, 0
+    div  r9
+    add  dl, '0'
+    dec  rsi
+    mov  [rsi], dl
+    test rax, rax
+    jnz  .it_l
+    test r8, r8
+    jns  .it_d
+    dec  rsi
+    mov  byte [rsi], '-'
+.it_d:
+    lea  rcx, [rbx + Q_TMP + 60]
+    sub  rcx, rsi
+    ret
+
+; .q_text_int  rsi = text value (folded ''), rcx = n -> CF set and rax = int if it is a plain integer
+.q_text_int:
+    test rcx, rcx
+    jz   .ti_no
+    mov  rdx, rsi
+    mov  r9, rcx
+    cmp  byte [rdx], '-'
+    jne  .ti_l
+    inc  rdx
+    dec  r9
+    jz   .ti_no
+.ti_l:
+    movzx eax, byte [rdx]
+    sub  eax, '0'
+    cmp  eax, 9
+    ja   .ti_no
+    inc  rdx
+    dec  r9
+    jnz  .ti_l
+    cmp  rcx, 18                        ; fits in 64 bits
+    ja   .ti_no
+    call .q_atoi
+    stc
+    ret
+.ti_no:
+    clc
+    ret
+
+; ── json being built ───────────────────────────────────────────────────────
+; .jb_put  rbx = H, rsi = bytes, rcx = n
+.jb_put:
+    push r12
+    push r13
+    mov  r12, rsi
+    mov  r13, rcx
+    mov  rax, [rbx + Q_JLEN]
+    add  rax, r13
+    inc  rax
+    cmp  rax, [rbx + Q_JCAP]
+    jbe  .jp_fit
+    add  rax, rax                       ; grow: twice what is needed
+    add  rax, 256
+    push rax
+    push rax
+    mov  rdi, rbx
+    mov  rsi, rax
+    call .hz_alloc
+    pop  rcx
+    pop  rcx
+    test rax, rax
+    jz   .jp_oom
+    mov  [rbx + Q_JCAP], rcx
+    mov  rdi, rax
+    mov  rsi, [rbx + Q_JB]
+    mov  rcx, [rbx + Q_JLEN]
+    mov  [rbx + Q_JB], rax
+    rep  movsb
+.jp_fit:
+    mov  rdi, [rbx + Q_JB]
+    add  rdi, [rbx + Q_JLEN]
+    mov  rsi, r12
+    mov  rcx, r13
+    rep  movsb
+    add  [rbx + Q_JLEN], r13
+    pop  r13
+    pop  r12
+    ret
+.jp_oom:
+    lea  rsi, [.q_e_full]
+    mov  rdx, 0
+    jmp  .q_fail
+.jb_c:                                  ; al = one byte
+    push rax
+    mov  rsi, rsp
+    mov  ecx, 1
+    call .jb_put
+    pop  rax
+    ret
+
+; .jb_jstr  rbx = H, rsi = text, rcx = n, edx = 1 if it holds '' pairs to fold
+;   as a JSON string, escaped as the C build escapes it
+.jb_jstr:
+    push r12
+    push r13
+    push r14
+    mov  r12, rsi
+    mov  r13, rcx
+    mov  r14d, edx
+    mov  al, '"'
+    call .jb_c
+.js_l:
+    test r13, r13
+    jz   .js_d
+    movzx eax, byte [r12]
+    inc  r12
+    dec  r13
+    cmp  al, 0x27
+    jne  .js_c
+    test r14d, r14d
+    jz   .js_c
+    inc  r12                            ; '' -> '
+    dec  r13
+.js_c:
+    cmp  al, '"'
+    je   .js_esc
+    cmp  al, '\'
+    je   .js_esc
+    cmp  al, 0x20
+    jb   .js_ctl
+    call .jb_c
+    jmp  .js_l
+.js_esc:
+    push rax
+    mov  al, '\'
+    call .jb_c
+    pop  rax
+    call .jb_c
+    jmp  .js_l
+.js_ctl:
+    mov  ecx, eax
+    mov  al, '\'
+    call .jb_c
+    mov  al, 'n'
+    cmp  ecx, 10
+    je   .js_c1
+    mov  al, 'r'
+    cmp  ecx, 13
+    je   .js_c1
+    mov  al, 't'
+    cmp  ecx, 9
+    je   .js_c1
+    push rcx                            ; \u00XX
+    mov  al, 'u'
+    call .jb_c
+    mov  al, '0'
+    call .jb_c
+    mov  al, '0'
+    call .jb_c
+    mov  eax, [rsp]
+    shr  eax, 4
+    call .q_hexd
+    call .jb_c
+    pop  rax
+    and  eax, 15
+    call .q_hexd
+.js_c1:
+    call .jb_c
+    jmp  .js_l
+.js_d:
+    mov  al, '"'
+    call .jb_c
+    pop  r14
+    pop  r13
+    pop  r12
+    ret
+.q_hexd:                                ; al = 0..15 -> hex digit
+    add  al, '0'
+    cmp  al, '9'
+    jbe  .hd_r
+    add  al, 39
+.hd_r:
+    ret
+
+; .jb_val  rbx = H, rdi = value slot    a value as JSON
+.jb_val:
+    mov  rax, [rdi]
+    cmp  rax, T_INT
+    je   .jv_int
+    cmp  rax, T_TEXT
+    je   .jv_text
+    lea  rsi, [.q_k_nulll]
+    mov  ecx, 4
+    jmp  .jb_put
+.jv_int:
+    mov  rax, [rdi + 8]
+    call .q_itoa
+    jmp  .jb_put
+.jv_text:
+    mov  rsi, [rdi + 8]
+    mov  rcx, [rdi + 16]
+    mov  edx, 1
+    jmp  .jb_jstr
+
+; ── reading rows: one field of a flat JSON object ──────────────────────────
+; .q_jfield  rdi = json, rsi = json length, rdx = name, rcx = name length
+;   -> rax = the value's first byte (0 = no such field), rdx = its raw length
+.q_jfield:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov  r12, rdi
+    lea  r13, [rdi + rsi]               ; end
+    mov  r14, rdx
+    mov  rbx, rcx
+.jf_scan:
+    cmp  r12, r13
+    jae  .jf_none
+    cmp  byte [r12], '"'
+    je   .jf_key
+    inc  r12
+    jmp  .jf_scan
+.jf_key:
+    inc  r12                            ; a key: "name":
+    mov  rsi, r12
+.jf_ke:
+    cmp  r12, r13
+    jae  .jf_none
+    mov  al, [r12]
+    inc  r12
+    cmp  al, '\'
+    jne  .jf_kq
+    inc  r12
+    jmp  .jf_ke
+.jf_kq:
+    cmp  al, '"'
+    jne  .jf_ke
+    lea  rcx, [r12 - 1]
+    sub  rcx, rsi                       ; key length
+    inc  r12                            ; past ':'
+    mov  rdi, r12                       ; the value
+    call .q_jskip                       ; r12 -> past the value
+    cmp  rcx, rbx
+    jne  .jf_next
+    push rdi
+    mov  rdi, r14
+    mov  rdx, rbx
+.jf_cmp:
+    test rdx, rdx
+    jz   .jf_hit
+    mov  al, [rsi]
+    cmp  al, [rdi]
+    jne  .jf_miss
+    inc  rsi
+    inc  rdi
+    dec  rdx
+    jmp  .jf_cmp
+.jf_hit:
+    pop  rax
+    mov  rdx, r12
+    sub  rdx, rax
+    jmp  .jf_r
+.jf_miss:
+    pop  rdi
+.jf_next:
+    cmp  r12, r13                       ; past the ',' to the next key
+    jae  .jf_none
+    cmp  byte [r12], '"'
+    je   .jf_key
+    inc  r12
+    jmp  .jf_next
+.jf_none:
+    mov  eax, 0
+    mov  edx, 0
+.jf_r:
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  rbx
+    ret
+; .q_jskip  r12 = a value's start, r13 = end -> r12 past it (strings, numbers, words)
+.q_jskip:
+    cmp  r12, r13
+    jae  .sk_r
+    cmp  byte [r12], '"'
+    jne  .sk_w
+    inc  r12
+.sk_s:
+    cmp  r12, r13
+    jae  .sk_r
+    mov  al, [r12]
+    inc  r12
+    cmp  al, '\'
+    jne  .sk_q
+    inc  r12
+    jmp  .sk_s
+.sk_q:
+    cmp  al, '"'
+    jne  .sk_s
+    ret
+.sk_w:
+    cmp  r12, r13
+    jae  .sk_r
+    mov  al, [r12]
+    cmp  al, ','
+    je   .sk_r
+    cmp  al, '}'
+    je   .sk_r
+    inc  r12
+    jmp  .sk_w
+.sk_r:
+    ret
+
+; .q_outval  rdi = H, rsi = raw JSON value, rcx = length     as the shell shows it
+;   (null: nothing; "text": the text; numbers: as they are)
+.q_outval:
+    push rbx
+    push r12
+    push r13
+    mov  rbx, rdi
+    mov  r12, rsi
+    mov  r13, rcx
+    test r13, r13
+    jz   .ov_r
+    cmp  byte [r12], 'n'
+    je   .ov_r
+    cmp  byte [r12], '"'
+    je   .ov_str
+    mov  rdi, rbx
+    mov  rsi, r12
+    mov  rcx, r13
+    call .q_out
+    jmp  .ov_r
+.ov_str:
+    inc  r12
+    sub  r13, 2
+.ov_l:
+    test r13, r13
+    jle  .ov_r
+    movzx eax, byte [r12]
+    inc  r12
+    dec  r13
+    cmp  al, '\'
+    jne  .ov_c
+    movzx eax, byte [r12]
+    inc  r12
+    dec  r13
+    cmp  al, 'n'
+    jne  .ov_e1
+    mov  al, 10
+.ov_e1:
+    cmp  al, 'r'
+    jne  .ov_e2
+    mov  al, 13
+.ov_e2:
+    cmp  al, 't'
+    jne  .ov_e3
+    mov  al, 9
+.ov_e3:
+    cmp  al, 'u'
+    jne  .ov_c
+    mov  eax, 0                         ; \u00XX
+    mov  ecx, 4
+.ov_u:
+    shl  eax, 4
+    movzx edx, byte [r12]
+    inc  r12
+    dec  r13
+    or   dl, 0x20
+    sub  dl, '0'
+    cmp  dl, 9
+    jbe  .ov_ud
+    sub  dl, 39
+.ov_ud:
+    or   al, dl
+    dec  ecx
+    jnz  .ov_u
+.ov_c:
+    mov  rdi, rbx
+    call .q_outc
+    jmp  .ov_l
+.ov_r:
+    pop  r13
+    pop  r12
+    pop  rbx
+    ret
+
+; ── schema ─────────────────────────────────────────────────────────────────
+; .q_key  rbx = H, rsi = table, rcx = len, rdx = pk text, r8 = pk len -> rax = Q_KEY "t/pk"
+.q_key:
+    lea  rdi, [rbx + Q_KEY]
+    rep  movsb
+    mov  byte [rdi], '/'
+    inc  rdi
+    mov  rsi, rdx
+    mov  rcx, r8
+    cmp  rcx, 1000
+    jbe  .qk_fit
+    mov  ecx, 1000
+.qk_fit:
+    rep  movsb
+    mov  byte [rdi], 0
+    lea  rax, [rbx + Q_KEY]
+    ret
+
+; .q_schema  rbx = H, rsi = table, rcx = len -> eax 1 found (columns parsed) / 0
+.q_schema:
+    push r12
+    push r13
+    mov  [rbx + Q_TNAME], rsi
+    mov  [rbx + Q_TNLEN], rcx
+    push rsi                            ; the name, NUL-terminated, for puts (type)
+    push rcx
+    lea  rdi, [rbx + Q_TZ]
+    cmp  rcx, 31
+    jbe  .sc_tz
+    mov  ecx, 31
+.sc_tz:
+    rep  movsb
+    mov  byte [rdi], 0
+    pop  rcx
+    pop  rsi
+    mov  rdx, rsi
+    mov  r8, rcx
+    lea  rsi, [.q_s_schema]
+    mov  ecx, 8
+    call .q_key
+    sub  rsp, 16
+    mov  rdi, rbx
+    mov  rsi, rax
+    mov  rdx, rsp
+    lea  rcx, [rsp + 8]
+    call .hz_get
+    mov  r12, [rsp]
+    mov  r13, [rsp + 8]
+    add  rsp, 16
+    test eax, eax
+    jz   .sc_no
+    mov  rdi, r12                       ; {"name":..,"sql":"CREATE ..."}
+    mov  rsi, r13
+    lea  rdx, [.q_s_sql]
+    mov  ecx, 3
+    call .q_jfield
+    test rax, rax
+    jz   .sc_no
+    ; unescape the sql text into the schema buffer
+    mov  r12, rax
+    mov  r13, rdx
+    lea  rsi, [r13 + 16]
+    cmp  rsi, [rbx + Q_SCBCAP]
+    jbe  .sc_buf
+    push rsi
+    push rsi
+    mov  rdi, rbx
+    call .hz_alloc
+    pop  rcx
+    pop  rcx
+    mov  [rbx + Q_SCB], rax
+    mov  [rbx + Q_SCBCAP], rcx
+.sc_buf:
+    mov  rdi, [rbx + Q_SCB]
+    lea  rsi, [r12 + 1]
+    lea  rcx, [r13 - 2]
+.sc_un:
+    test rcx, rcx
+    jle  .sc_und
+    mov  al, [rsi]
+    inc  rsi
+    dec  rcx
+    cmp  al, '\'
+    jne  .sc_unc
+    mov  al, [rsi]
+    inc  rsi
+    dec  rcx
+    cmp  al, 'n'
+    jne  .sc_u1
+    mov  al, 10
+.sc_u1:
+    cmp  al, 't'
+    jne  .sc_u2
+    mov  al, 9
+.sc_u2:
+    cmp  al, 'r'
+    jne  .sc_unc
+    mov  al, 13
+.sc_unc:
+    mov  [rdi], al
+    inc  rdi
+    jmp  .sc_un
+.sc_und:
+    mov  byte [rdi], 0
+    ; parse it in place of the statement, then come back
+    push qword [rbx + Q_P]
+    push qword [rbx + Q_TOK]
+    push qword [rbx + Q_TLEN]
+    push qword [rbx + Q_TTYP]
+    push qword [rbx + Q_TNAME]
+    push qword [rbx + Q_TNLEN]
+    mov  rax, [rbx + Q_SCB]
+    mov  [rbx + Q_P], rax
+    call .q_next
+    call .q_create_cols                 ; CREATE TABLE [IF NOT EXISTS] name ( ... )
+    pop  qword [rbx + Q_TNLEN]
+    pop  qword [rbx + Q_TNAME]
+    pop  qword [rbx + Q_TTYP]
+    pop  qword [rbx + Q_TLEN]
+    pop  qword [rbx + Q_TOK]
+    pop  qword [rbx + Q_P]
+    mov  eax, 1
+    pop  r13
+    pop  r12
+    ret
+.sc_no:
+    mov  eax, 0
+    pop  r13
+    pop  r12
+    ret
+
+.q_need_table:                          ; rbx = H, rsi/rcx = name: its schema or an error
+    push rsi
+    push rcx
+    call .q_schema
+    pop  rcx
+    pop  rdx
+    test eax, eax
+    jnz  .nt_r
+    lea  rsi, [.q_e_notable]
+    jmp  .q_fail
+.nt_r:
+    ret
+
+; .q_create_cols  rbx = H, at CREATE: columns into Q_COLS (table name skipped)
+.q_create_cols:
+    push r12
+    push r13
+    lea  rdi, [.q_k_create]
+    call .q_want
+    lea  rdi, [.q_k_table]
+    call .q_want
+    lea  rdi, [.q_k_if]
+    call .q_kw
+    jne  .cc_name
+    call .q_next
+    lea  rdi, [.q_k_not]
+    call .q_want
+    lea  rdi, [.q_k_exists]
+    call .q_want
+.cc_name:
+    call .q_name
+    mov  al, '('
+    call .q_wantm
+    mov  dword [rbx + Q_NCOL], 0
+    mov  dword [rbx + Q_PK], -1
+    mov  dword [rbx + Q_REFC], -1
+.cc_col:
+    lea  rdi, [.q_k_primary]            ; PRIMARY KEY (col) as its own item
+    call .q_kw
+    jne  .cc_def
+    call .q_next
+    lea  rdi, [.q_k_key]
+    call .q_want
+    mov  al, '('
+    call .q_wantm
+    call .q_name
+    call .q_colidx
+    mov  [rbx + Q_PK], eax
+    mov  al, ')'
+    call .q_wantm
+    jmp  .cc_sep
+.cc_def:
+    mov  r12d, [rbx + Q_NCOL]
+    cmp  r12d, 16
+    jae  .cc_many
+    imul r13, r12, C_SZ
+    lea  r13, [rbx + Q_COLS + r13]
+    call .q_name
+    mov  [r13], rsi
+    mov  [r13 + 8], rcx
+    mov  qword [r13 + 16], 0
+    mov  qword [r13 + 24], 0
+    mov  qword [r13 + 32], 0
+    imul rax, r12, V_SZ                 ; no default
+    mov  qword [rbx + Q_DEF + rax], T_NONE
+    inc  dword [rbx + Q_NCOL]
+    mov  ecx, 0                         ; first word after the name: the type
+.cc_words:
+    mov  al, ','
+    call .q_mark
+    je   .cc_sep
+    mov  al, ')'
+    call .q_mark
+    je   .cc_sep
+    cmp  qword [rbx + Q_TTYP], 0
+    je   .cc_eof
+    lea  rdi, [.q_k_primary]
+    call .q_kw
+    jne  .cc_w1
+    mov  [rbx + Q_PK], r12d
+    jmp  .cc_wn
+.cc_w1:
+    lea  rdi, [.q_k_not]
+    call .q_kw
+    jne  .cc_w2
+    call .q_next
+    lea  rdi, [.q_k_null]
+    call .q_want
+    or   qword [r13 + 16], 2            ; NOT NULL
+    jmp  .cc_words
+.cc_w2:
+    lea  rdi, [.q_k_default]
+    call .q_kw
+    jne  .cc_w3
+    call .q_next
+    imul rdi, r12, V_SZ
+    lea  rdi, [rbx + Q_DEF + rdi]
+    call .q_value
+    jmp  .cc_words
+.cc_w3:
+    lea  rdi, [.q_k_references]
+    call .q_kw
+    jne  .cc_w4
+    call .q_next
+    call .q_name
+    mov  [r13 + 24], rsi
+    mov  [r13 + 32], rcx
+    mov  [rbx + Q_REFC], r12d
+    mov  al, '('                        ; REFERENCES u(col): the column is u's key
+    call .q_mark
+    jne  .cc_words
+    call .q_next
+    call .q_name
+    mov  al, ')'
+    call .q_wantm
+    jmp  .cc_words
+.cc_w4:
+    cmp  qword [rbx + Q_TTYP], 1        ; a type word holding INT: integer affinity
+    jne  .cc_wn
+    mov  rsi, [rbx + Q_TOK]
+    mov  rcx, [rbx + Q_TLEN]
+.cc_int:
+    cmp  rcx, 3
+    jb   .cc_wn
+    mov  eax, [rsi]
+    or   eax, 0x202020
+    and  eax, 0xFFFFFF
+    cmp  eax, 'int'
+    je   .cc_isint
+    inc  rsi
+    dec  rcx
+    jmp  .cc_int
+.cc_isint:
+    or   qword [r13 + 16], 1
+.cc_wn:
+    call .q_next
+    jmp  .cc_words
+.cc_sep:
+    mov  al, ','
+    call .q_mark
+    jne  .cc_close
+    call .q_next
+    jmp  .cc_col
+.cc_close:
+    mov  al, ')'
+    call .q_wantm
+    pop  r13
+    pop  r12
+    ret
+.cc_many:
+    lea  rsi, [.q_e_many]
+    mov  rdx, 0
+    jmp  .q_fail
+.cc_eof:
+    lea  rsi, [.q_e_eof]
+    mov  rdx, 0
+    jmp  .q_fail
+
+; .q_colidx  rbx = H, rsi/rcx = name -> eax = column (error if none)
+.q_colidx:
+    push r12
+    mov  r12d, 0
+.ci_l:
+    cmp  r12d, [rbx + Q_NCOL]
+    jae  .ci_no
+    imul rax, r12, C_SZ
+    mov  rdi, [rbx + Q_COLS + rax]
+    mov  rdx, [rbx + Q_COLS + rax + 8]
+    push rsi
+    push rcx
+    call .q_eq
+    pop  rcx
+    pop  rsi
+    je   .ci_hit
+    inc  r12d
+    jmp  .ci_l
+.ci_hit:
+    mov  eax, r12d
+    pop  r12
+    ret
+.ci_no:
+    pop  r12
+    mov  rdx, rsi
+    lea  rsi, [.q_e_nocol]
+    jmp  .q_fail
+
+; ── the row a statement names ──────────────────────────────────────────────
+; .q_where  rbx = H     [WHERE col = v] -> Q_WCOL / Q_WVAL
+.q_where:
+    mov  dword [rbx + Q_WCOL], -1
+    lea  rdi, [.q_k_where]
+    call .q_kw
+    jne  .wh_r
+    call .q_next
+    call .q_name
+    call .q_colidx
+    mov  [rbx + Q_WCOL], eax
+    mov  al, '='
+    call .q_wantm
+    lea  rdi, [rbx + Q_WVAL]
+    call .q_value
+.wh_r:
+    ret
+
+; .q_pktext  rbx = H, rdi = value slot -> rsi/rcx = the key's text (error for NULL)
+.q_pktext:
+    mov  rax, [rdi]
+    cmp  rax, T_INT
+    je   .pt_int
+    cmp  rax, T_TEXT
+    jne  .pt_null
+    mov  rsi, [rdi + 8]                 ; fold '' into Q_PKB (longer than 1090: counted, not kept;
+    mov  rcx, [rdi + 16]                ;  such a key is refused as too long anyway)
+    lea  rdx, [rbx + Q_PKB]
+    mov  r8, rdx
+.pt_f:
+    test rcx, rcx
+    jz   .pt_fd
+    mov  al, [rsi]
+    lea  r9, [r8 + 1090]
+    cmp  rdx, r9
+    jae  .pt_skip
+    mov  [rdx], al
+.pt_skip:
+    inc  rsi
+    inc  rdx
+    dec  rcx
+    cmp  al, 0x27
+    jne  .pt_f
+    inc  rsi
+    dec  rcx
+    jmp  .pt_f
+.pt_fd:
+    mov  rsi, r8
+    mov  rcx, rdx
+    sub  rcx, r8
+    ret
+.pt_int:
+    mov  rax, [rdi + 8]
+    jmp  .q_itoa
+.pt_null:
+    mov  esi, 0
+    mov  ecx, 0
+    ret
+
+; .q_collect  rbx = H     every live row of the table into Q_ROWS (then WHERE, then key order)
+.q_collect:
+    push r12
+    mov  qword [rbx + Q_RN], 0
+    ; WHERE on the primary key: one probe
+    mov  eax, [rbx + Q_WCOL]
+    cmp  eax, -1
+    je   .co_scan
+    cmp  eax, [rbx + Q_PK]
+    jne  .co_scan
+    lea  rdi, [rbx + Q_WVAL]
+    call .q_pktext
+    test rsi, rsi
+    jz   .co_done
+    mov  rdx, rsi
+    mov  r8, rcx
+    mov  rsi, [rbx + Q_TNAME]
+    mov  rcx, [rbx + Q_TNLEN]
+    call .q_key
+    mov  rdi, rax
+    call .hz_key_phi
+    mov  rdi, rbx
+    mov  rsi, rax
+    call .hz_find
+    test rax, rax
+    jz   .co_done
+    cmp  byte [rax + R_DEL], 0
+    jne  .co_done
+    mov  rdi, rax
+    mov  rsi, rbx
+    call .q_take
+    jmp  .co_done
+.co_scan:
+    ; the table's name as a type (NUL-terminated copy)
+    lea  rdi, [rbx + Q_TMP]
+    mov  rsi, [rbx + Q_TNAME]
+    mov  rcx, [rbx + Q_TNLEN]
+    cmp  rcx, 31
+    jbe  .co_tn
+    mov  ecx, 31
+.co_tn:
+    rep  movsb
+    mov  byte [rdi], 0
+    mov  rdi, rbx
+    lea  rsi, [rbx + Q_TMP]
+    lea  rdx, [.q_take]
+    mov  rcx, rbx
+    call .hz_each
+    cmp  dword [rbx + Q_WCOL], -1
+    je   .co_sort
+    ; keep the rows whose column equals the value (as JSON text)
+    mov  qword [rbx + Q_JLEN], 0
+    lea  rdi, [rbx + Q_WVAL]
+    call .jb_val
+    mov  r12, 0
+    mov  r8, 0                          ; kept
+.co_f:
+    cmp  r12, [rbx + Q_RN]
+    jae  .co_fd
+    mov  rax, [rbx + Q_ROWS]
+    mov  r9, [rax + r12*8]
+    push r8
+    push r9
+    mov  rdi, [r9 + R_JSON]
+    mov  esi, [r9 + R_JLEN]
+    mov  eax, [rbx + Q_WCOL]
+    imul rax, rax, C_SZ
+    mov  rdx, [rbx + Q_COLS + rax]
+    mov  rcx, [rbx + Q_COLS + rax + 8]
+    call .q_jfield
+    pop  r9
+    pop  r8
+    cmp  qword [rbx + Q_WVAL], T_NULL   ; col = NULL never matches (SQL)
+    je   .co_fn
+    test rax, rax
+    jz   .co_fn
+    cmp  rdx, [rbx + Q_JLEN]
+    jne  .co_fn
+    mov  rsi, rax
+    mov  rdi, [rbx + Q_JB]
+    mov  rcx, rdx
+    repe cmpsb
+    jne  .co_fn
+    mov  rax, [rbx + Q_ROWS]
+    mov  [rax + r8*8], r9
+    inc  r8
+.co_fn:
+    inc  r12
+    jmp  .co_f
+.co_fd:
+    mov  [rbx + Q_RN], r8
+.co_sort:
+    cmp  byte [rbx + Q_NOSORT], 0
+    jne  .co_done
+    call .q_sort
+.co_done:
+    pop  r12
+    ret
+
+; .q_take  rdi = record, rsi = H      (an hz_each callback: System V)
+.q_take:
+    push rbx
+    push r12
+    sub  rsp, 8
+    mov  rbx, rsi
+    mov  r12, rdi
+    mov  rax, [rbx + Q_RN]
+    cmp  rax, [rbx + Q_RCAP]
+    jb   .tk_fit
+    lea  rsi, [rax*8 + 64]
+    shl  rsi, 1
+    mov  rdi, rbx
+    call .hz_alloc
+    test rax, rax
+    jz   .tk_r
+    mov  rdi, rax
+    mov  rsi, [rbx + Q_ROWS]
+    mov  rcx, [rbx + Q_RN]
+    shl  rcx, 3
+    mov  [rbx + Q_ROWS], rax
+    rep  movsb
+    mov  rax, [rbx + Q_RN]
+    lea  rax, [rax*2 + 16]
+    mov  [rbx + Q_RCAP], rax
+.tk_fit:
+    mov  rax, [rbx + Q_ROWS]
+    mov  rcx, [rbx + Q_RN]
+    mov  [rax + rcx*8], r12
+    inc  qword [rbx + Q_RN]
+.tk_r:
+    add  rsp, 8
+    pop  r12
+    pop  rbx
+    ret
+
+; .q_sortkey  rbx = H, rdi = record -> rax = number (CF clear) or rsi/rcx = text (CF set)
+;   the key after "table/": a number when the key is a number
+.q_sortkey:
+    mov  rsi, [rdi + R_KEY]
+    mov  ecx, [rdi + R_KLEN]
+    mov  rax, [rbx + Q_TNLEN]
+    inc  rax
+    add  rsi, rax
+    sub  rcx, rax
+    push rsi
+    push rcx
+    call .q_text_int
+    pop  rcx
+    pop  rsi
+    jc   .sk_num
+    stc
+    ret
+.sk_num:
+    clc
+    ret
+
+; .q_before  rbx = H, rdi = record a, rsi = record b -> CF set if a sorts before b
+;   numbers before text, numbers by value, text by bytes
+.q_before:
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    mov  r12, rsi
+    call .q_sortkey                     ; a: rsi/rcx its key text, rax its number, CF text
+    mov  r13, rsi
+    mov  r14, rcx
+    mov  rbp, rax
+    setc r15b
+    mov  rdi, r12
+    call .q_sortkey                     ; b
+    setc dl
+    cmp  r15b, dl
+    jb   .bf_yes                        ; number before text
+    ja   .bf_no
+    test r15b, r15b
+    jnz  .bf_bytes
+    cmp  rbp, rax                       ; numbers by value
+    jl   .bf_yes
+    jg   .bf_no
+.bf_bytes:                              ; then bytes, shorter first
+    mov  rdi, r13
+    mov  rdx, r14
+.bf_t:
+    test rdx, rdx
+    jz   .bf_ashort
+    test rcx, rcx
+    jz   .bf_no
+    mov  al, [rdi]
+    cmp  al, [rsi]
+    jb   .bf_yes
+    ja   .bf_no
+    inc  rdi
+    inc  rsi
+    dec  rdx
+    dec  rcx
+    jmp  .bf_t
+.bf_ashort:
+    test rcx, rcx
+    jnz  .bf_yes
+.bf_no:
+    pop  rbp
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    clc
+    ret
+.bf_yes:
+    pop  rbp
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    stc
+    ret
+
+; .q_sort  rbx = H     Q_ROWS by key (shell sort, gaps n/2, n/4, ...)
+.q_sort:
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    mov  r12, [rbx + Q_RN]
+    shr  r12, 1                         ; gap
+.so_gap:
+    test r12, r12
+    jz   .so_d
+    mov  r13, r12                       ; i
+.so_i:
+    cmp  r13, [rbx + Q_RN]
+    jae  .so_ng
+    mov  rax, [rbx + Q_ROWS]
+    mov  r15, [rax + r13*8]             ; the row being placed
+    mov  r14, r13                       ; j
+.so_j:
+    cmp  r14, r12
+    jb   .so_put
+    mov  rax, [rbx + Q_ROWS]
+    mov  rbp, r14
+    sub  rbp, r12
+    mov  rdi, r15
+    mov  rsi, [rax + rbp*8]
+    call .q_before
+    jnc  .so_put
+    mov  rax, [rbx + Q_ROWS]
+    mov  rcx, [rax + rbp*8]
+    mov  [rax + r14*8], rcx
+    mov  r14, rbp
+    jmp  .so_j
+.so_put:
+    mov  rax, [rbx + Q_ROWS]
+    mov  [rax + r14*8], r15
+    inc  r13
+    jmp  .so_i
+.so_ng:
+    shr  r12, 1
+    jmp  .so_gap
+.so_d:
+    pop  rbp
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    ret
+
+; ── statements ─────────────────────────────────────────────────────────────
+
+; CREATE TABLE
+.st_create:
+    mov  rax, [rbx + Q_TOK]
+    mov  [rbx + Q_STMT], rax
+    mov  rax, [rbx + Q_P]               ; look ahead for the name and IF NOT EXISTS
+    push rax
+    call .q_next
+    lea  rdi, [.q_k_table]
+    call .q_want
+    mov  r13d, 0
+    lea  rdi, [.q_k_if]
+    call .q_kw
+    jne  .cr_nm
+    mov  r13d, 1
+    call .q_next
+    lea  rdi, [.q_k_not]
+    call .q_want
+    lea  rdi, [.q_k_exists]
+    call .q_want
+.cr_nm:
+    call .q_name
+    mov  r14, rsi
+    mov  r15, rcx
+    pop  rax
+    cmp  r15, 31
+    ja   .cr_long
+    mov  rsi, r14
+    mov  rcx, r15
+    call .q_schema
+    test eax, eax
+    jz   .cr_new
+    test r13d, r13d
+    jnz  .cr_skip
+    mov  rdx, r14
+    lea  rsi, [.q_e_exists]
+    mov  rcx, r15
+    jmp  .q_fail
+.cr_skip:                               ; IF NOT EXISTS and it does: the rest is not read
+    cmp  qword [rbx + Q_TTYP], 0
+    je   .st_done
+    call .q_next
+    jmp  .cr_skip
+.cr_new:
+    mov  rax, [rbx + Q_STMT]            ; parse the whole text (columns, keys)
+    mov  [rbx + Q_P], rax
+    call .q_next
+    call .q_create_cols
+    mov  r12, [rbx + Q_TOK]             ; the text: CREATE ... up to ';' or the end, trimmed
+.cr_trim:
+    cmp  r12, [rbx + Q_STMT]
+    jbe  .cr_t
+    movzx eax, byte [r12 - 1]
+    cmp  al, ' '
+    je   .cr_td
+    cmp  al, 9
+    je   .cr_td
+    cmp  al, 10
+    je   .cr_td
+    cmp  al, 13
+    je   .cr_td
+    jmp  .cr_t
+.cr_td:
+    dec  r12
+    jmp  .cr_trim
+.cr_t:
+    mov  qword [rbx + Q_JLEN], 0        ; {"name":"t","sql":"..."}
+    lea  rsi, [.q_s_jname]
+    mov  ecx, 8
+    call .jb_put
+    mov  rsi, r14
+    mov  rcx, r15
+    mov  edx, 0
+    call .jb_jstr
+    lea  rsi, [.q_s_jsql]
+    mov  ecx, 7
+    call .jb_put
+    mov  rsi, [rbx + Q_STMT]
+    mov  rcx, r12
+    sub  rcx, rsi
+    mov  edx, 0
+    call .jb_jstr
+    mov  al, '}'
+    call .jb_c
+    lea  rsi, [.q_s_schema]
+    mov  ecx, 8
+    mov  rdx, r14
+    mov  r8, r15
+    call .q_key
+    mov  r12, rax
+    call .q_begin
+    mov  rdi, rbx
+    mov  rsi, r12
+    lea  rdx, [.q_s_schema]
+    mov  ecx, 0
+    mov  r8, [rbx + Q_JB]
+    mov  r9, [rbx + Q_JLEN]
+    call .hz_put
+    call .q_end
+    jmp  .st_done
+.cr_long:
+    lea  rsi, [.q_e_long]
+    mov  rdx, 0
+    jmp  .q_fail
+
+; DROP TABLE
+.st_drop:
+    call .q_next
+    lea  rdi, [.q_k_table]
+    call .q_want
+    mov  r13d, 0
+    lea  rdi, [.q_k_if]
+    call .q_kw
+    jne  .dr_nm
+    mov  r13d, 1
+    call .q_next
+    lea  rdi, [.q_k_exists]
+    call .q_want
+.dr_nm:
+    call .q_name
+    mov  r14, rsi
+    mov  r15, rcx
+    call .q_schema
+    test eax, eax
+    jnz  .dr_go
+    test r13d, r13d
+    jnz  .st_done
+    mov  rdx, r14
+    mov  rcx, r15
+    lea  rsi, [.q_e_notable]
+    jmp  .q_fail
+.dr_go:
+    mov  dword [rbx + Q_WCOL], -1
+    call .q_collect
+    call .q_begin
+    call .q_del_rows
+    lea  rsi, [.q_s_schema]
+    mov  ecx, 8
+    mov  rdx, r14
+    mov  r8, r15
+    call .q_key
+    mov  rdi, rbx
+    mov  rsi, rax
+    call .hz_del
+    call .q_end
+    jmp  .st_done
+
+.q_del_rows:                            ; every collected row gets its tombstone
+    push r12
+    mov  r12, 0
+.dl_l:
+    cmp  r12, [rbx + Q_RN]
+    jae  .dl_d
+    mov  rax, [rbx + Q_ROWS]
+    mov  rax, [rax + r12*8]
+    mov  rdi, rbx
+    mov  rsi, [rax + R_KEY]
+    call .hz_del
+    inc  r12
+    jmp  .dl_l
+.dl_d:
+    pop  r12
+    ret
+
+; a statement is one seal (inside BEGIN ... COMMIT, the COMMIT is)
+.q_begin:
+    mov  rdi, rbx
+    jmp  .hz_begin
+.q_end:
+    mov  rdi, rbx
+    call .hz_end
+    cmp  eax, ERR_SEAL
+    je   .qe_seal
+    test eax, eax
+    jnz  .qe_fail
+    ret
+.qe_seal:
+    lea  rsi, [.q_e_sealed]
+    mov  rdx, 0
+    jmp  .q_fail
+.qe_fail:
+    lea  rsi, [.q_e_write]
+    mov  rdx, 0
+    jmp  .q_fail
+
+; INSERT [OR REPLACE | OR IGNORE] INTO t [(cols)] VALUES (...), ...
+.st_insert:
+    call .q_next
+    mov  qword [rbx + Q_CONF], 0
+    lea  rdi, [.q_k_or]
+    call .q_kw
+    jne  .in_into
+    call .q_next
+    mov  qword [rbx + Q_CONF], 1
+    lea  rdi, [.q_k_replace]
+    call .q_kw
+    je   .in_conf
+    mov  qword [rbx + Q_CONF], 2
+    lea  rdi, [.q_k_ignore]
+    call .q_kw
+    jne  .in_orbad
+.in_conf:
+    call .q_next
+.in_into:
+    lea  rdi, [.q_k_into]
+    call .q_want
+    call .q_name
+    call .q_need_table
+    ; the column list: Q_SELC holds the order values come in
+    mov  al, '('
+    call .q_mark
+    jne  .in_all
+    call .q_next
+    mov  r12d, 0
+.in_cl:
+    cmp  r12d, 16
+    jae  .in_many
+    call .q_name
+    call .q_colidx
+    mov  [rbx + Q_SELC + r12*4], eax
+    inc  r12d
+    mov  al, ','
+    call .q_mark
+    jne  .in_cle
+    call .q_next
+    jmp  .in_cl
+.in_cle:
+    mov  [rbx + Q_SELN], r12d
+    mov  al, ')'
+    call .q_wantm
+    jmp  .in_vals
+.in_all:
+    mov  eax, [rbx + Q_NCOL]
+    mov  [rbx + Q_SELN], eax
+    mov  ecx, 0
+.in_al:
+    cmp  ecx, eax
+    jae  .in_vals
+    mov  [rbx + Q_SELC + rcx*4], ecx
+    inc  ecx
+    jmp  .in_al
+.in_vals:
+    lea  rdi, [.q_k_values]
+    call .q_kw
+    jne  .in_novals
+    mov  rax, [rbx + Q_P]               ; just past VALUES: both passes start here
+    mov  [rbx + Q_STMT], rax
+    mov  qword [rbx + Q_RID0], 0
+    mov  byte [rbx + Q_RID0K], 0
+    mov  dword [rbx + Q_NPH], 0
+    mov  r15d, 0                        ; pass 0 checks every row, pass 1 writes them
+.in_pass:
+    mov  rax, [rbx + Q_STMT]
+    mov  [rbx + Q_P], rax
+    mov  rax, [rbx + Q_RID0]
+    mov  [rbx + Q_RID], rax
+    mov  al, [rbx + Q_RID0K]
+    mov  [rbx + Q_RIDK], al
+    call .q_next
+    cmp  r15d, 1
+    jne  .in_row
+    call .q_begin
+.in_row:
+    call .q_defaults
+    mov  al, '('
+    call .q_wantm
+    mov  r12d, 0
+.in_v:
+    cmp  r12d, [rbx + Q_SELN]
+    jae  .in_vd
+    test r12d, r12d
+    jz   .in_v1
+    mov  al, ','
+    call .q_mark
+    jne  .in_count
+    call .q_next
+.in_v1:
+    mov  eax, [rbx + Q_SELC + r12*4]
+    imul rdi, rax, V_SZ
+    lea  rdi, [rbx + Q_VALS + rdi]
+    call .q_value
+    inc  r12d
+    jmp  .in_v
+.in_vd:
+    mov  al, ')'
+    call .q_mark
+    jne  .in_count
+    call .q_next
+    call .q_row                         ; r15d = pass
+    mov  al, ','
+    call .q_mark
+    jne  .in_end
+    call .q_next
+    jmp  .in_row
+.in_end:
+    cmp  r15d, 0
+    jne  .in_done
+    mov  rax, [rbx + Q_RID]             ; the rowids pass 0 handed out start pass 1 again
+    mov  r15d, 1
+    jmp  .in_pass
+.in_done:
+    call .q_end
+    jmp  .st_done
+.in_count:
+    lea  rsi, [.q_e_count]
+    mov  rdx, 0
+    jmp  .q_fail
+.in_many:
+    lea  rsi, [.q_e_many]
+    mov  rdx, 0
+    jmp  .q_fail
+.in_novals:
+    lea  rsi, [.q_e_expected]
+    lea  rdx, [.q_k_values]
+    mov  rcx, -1
+    jmp  .q_fail
+.in_orbad:
+    lea  rsi, [.q_e_expected]
+    lea  rdx, [.q_k_replace]
+    mov  rcx, -1
+    jmp  .q_fail
+
+; .q_defaults  rbx = H    Q_VALS <- each column's DEFAULT (or absent)
+.q_defaults:
+    lea  rdi, [rbx + Q_VALS]
+    lea  rsi, [rbx + Q_DEF]
+    mov  ecx, 16 * V_SZ
+    rep  movsb
+    ret
+
+; .q_affinity  rbx = H     INTEGER columns take text that is a plain integer as a number
+.q_affinity:
+    push r12
+    mov  r12d, 0
+.af_l:
+    cmp  r12d, [rbx + Q_NCOL]
+    jae  .af_d
+    imul rax, r12, C_SZ
+    test qword [rbx + Q_COLS + rax + 16], 1
+    jz   .af_n
+    imul rdi, r12, V_SZ
+    lea  rdi, [rbx + Q_VALS + rdi]
+    cmp  qword [rdi], T_TEXT
+    jne  .af_n
+    mov  rsi, [rdi + 8]
+    mov  rcx, [rdi + 16]
+    push rdi
+    call .q_text_int
+    pop  rdi
+    jnc  .af_n
+    mov  qword [rdi], T_INT
+    mov  [rdi + 8], rax
+.af_n:
+    inc  r12d
+    jmp  .af_l
+.af_d:
+    pop  r12
+    ret
+
+; .q_notnull  rbx = H     NOT NULL columns must have a value
+.q_notnull:
+    mov  ecx, 0
+.nn_l:
+    cmp  ecx, [rbx + Q_NCOL]
+    jae  .nn_d
+    imul rax, rcx, C_SZ
+    test qword [rbx + Q_COLS + rax + 16], 2
+    jz   .nn_n
+    imul rdx, rcx, V_SZ
+    cmp  qword [rbx + Q_VALS + rdx], T_NULL
+    jbe  .nn_fail
+.nn_n:
+    inc  ecx
+    jmp  .nn_l
+.nn_d:
+    ret
+.nn_fail:
+    mov  rdx, [rbx + Q_COLS + rax]      ; "NOT NULL constraint failed: t.c"
+    mov  rcx, [rbx + Q_COLS + rax + 8]
+    lea  rsi, [.q_e_notnull]
+    jmp  .q_fail_tc
+
+; .q_fail_tc  rsi = message, rdx/rcx = column: fails with "table.column" as its detail
+.q_fail_tc:
+    push rsi
+    mov  r8, rdx
+    mov  r9, rcx
+    lea  rdi, [rbx + Q_PKB]
+    mov  rsi, [rbx + Q_TNAME]
+    mov  rcx, [rbx + Q_TNLEN]
+    rep  movsb
+    mov  byte [rdi], '.'
+    inc  rdi
+    mov  rsi, r8
+    mov  rcx, r9
+    cmp  rcx, 512
+    jbe  .ft_c
+    mov  ecx, 512
+.ft_c:
+    rep  movsb
+    lea  rdx, [rbx + Q_PKB]
+    mov  rcx, rdi
+    sub  rcx, rdx
+    pop  rsi
+    jmp  .q_fail
+
+; .q_next_rowid  rbx = H -> rax    one more than the largest number key of the table
+.q_next_rowid:
+    mov  rax, [rbx + Q_RID]
+    cmp  byte [rbx + Q_RIDK], 0
+    jne  .nr_have
+    push r12
+    push r13
+    mov  dword [rbx + Q_WCOL], -1
+    call .q_collect
+    mov  r13, 0                         ; the largest integer key (none: next is 1)
+    mov  r12, 0
+.nr_l:
+    cmp  r12, [rbx + Q_RN]
+    jae  .nr_d
+    mov  rax, [rbx + Q_ROWS]
+    mov  rdi, [rax + r12*8]
+    call .q_sortkey
+    jc   .nr_n
+    test r12, r12                       ; rows are in key order: integers first, by value,
+    jz   .nr_first                      ;  so the first is the smallest; any later one wins
+    cmp  rax, r13
+    jle  .nr_n
+.nr_first:
+    mov  r13, rax
+.nr_n:
+    inc  r12
+    jmp  .nr_l
+.nr_d:
+    lea  rax, [r13 + 1]
+    mov  [rbx + Q_RID0], rax
+    mov  byte [rbx + Q_RID0K], 1
+    mov  byte [rbx + Q_RIDK], 1
+    pop  r13
+    pop  r12
+.nr_have:
+    lea  rcx, [rax + 1]
+    mov  [rbx + Q_RID], rcx
+    ret
+
+; .q_refhex  rbx = H, rdi = value slot of the REFERENCES column -> rax = 16 hex (Q_REFH) or 0
+;   the parent row's phi address: phi_tau("u/<value>")
+.q_refhex:
+    cmp  qword [rdi], T_INT
+    jb   .rh_no
+    push rdi
+    call .q_pktext                      ; rsi/rcx
+    pop  rdi
+    mov  rdx, rsi
+    mov  r8, rcx
+    mov  eax, [rbx + Q_REFC]
+    imul rax, rax, C_SZ
+    mov  rsi, [rbx + Q_COLS + rax + 24]
+    mov  rcx, [rbx + Q_COLS + rax + 32]
+    call .q_key
+    mov  rdi, rax
+    call .hz_key_phi
+    lea  rdi, [rbx + Q_REFH + 16]
+    mov  byte [rdi], 0
+    mov  ecx, 16
+.rh_l:
+    dec  rdi
+    mov  edx, eax
+    and  edx, 15
+    push rax
+    mov  eax, edx
+    call .q_hexd
+    mov  [rdi], al
+    pop  rax
+    shr  rax, 4
+    dec  ecx
+    jnz  .rh_l
+    lea  rax, [rbx + Q_REFH]
+    ret
+.rh_no:
+    mov  eax, 0
+    ret
+
+; .q_rowjson  rbx = H     Q_VALS (present ones, in column order) -> Q_JB / Q_JLEN
+.q_rowjson:
+    push r12
+    push r13
+    mov  qword [rbx + Q_JLEN], 0
+    mov  al, '{'
+    call .jb_c
+    mov  r13d, 0                        ; written any
+    mov  r12d, 0
+.rj_l:
+    cmp  r12d, [rbx + Q_NCOL]
+    jae  .rj_d
+    imul rax, r12, V_SZ
+    cmp  qword [rbx + Q_VALS + rax], T_NONE
+    je   .rj_n
+    test r13d, r13d
+    jz   .rj_k
+    mov  al, ','
+    call .jb_c
+.rj_k:
+    mov  r13d, 1
+    imul rax, r12, C_SZ
+    mov  rsi, [rbx + Q_COLS + rax]
+    mov  rcx, [rbx + Q_COLS + rax + 8]
+    mov  edx, 0
+    call .jb_jstr
+    mov  al, ':'
+    call .jb_c
+    imul rdi, r12, V_SZ
+    lea  rdi, [rbx + Q_VALS + rdi]
+    call .jb_val
+.rj_n:
+    inc  r12d
+    jmp  .rj_l
+.rj_d:
+    mov  al, '}'
+    call .jb_c
+    pop  r13
+    pop  r12
+    ret
+
+; .q_row  rbx = H, r15d = pass (0 check, 1 write)    one VALUES row
+.q_row:
+    push r12
+    push r13
+    call .q_affinity
+    mov  qword [rbx + Q_REFP], 0        ; the lattice parent, before Q_KEY holds the row's key
+    cmp  r15d, 1
+    jne  .rw_k0
+    cmp  dword [rbx + Q_REFC], -1
+    je   .rw_k0
+    mov  eax, [rbx + Q_REFC]
+    imul rdi, rax, V_SZ
+    lea  rdi, [rbx + Q_VALS + rdi]
+    call .q_refhex
+    mov  [rbx + Q_REFP], rax
+.rw_k0:
+    ; the key
+    mov  eax, [rbx + Q_PK]
+    cmp  eax, -1
+    je   .rw_rowid
+    imul rdi, rax, V_SZ
+    lea  rdi, [rbx + Q_VALS + rdi]
+    cmp  qword [rdi], T_INT
+    jb   .rw_rowid
+    call .q_pktext
+    jmp  .rw_key
+.rw_rowid:
+    call .q_next_rowid
+    mov  ecx, [rbx + Q_PK]
+    cmp  ecx, -1
+    je   .rw_ri
+    imul rcx, rcx, V_SZ
+    mov  qword [rbx + Q_VALS + rcx], T_INT
+    mov  [rbx + Q_VALS + rcx + 8], rax
+.rw_ri:
+    call .q_itoa
+.rw_key:
+    mov  rdx, rsi
+    mov  r8, rcx
+    mov  rax, [rbx + Q_TNLEN]
+    lea  rax, [rax + rcx + 1]
+    cmp  rax, 1024
+    ja   .rw_long
+    mov  rsi, [rbx + Q_TNAME]
+    mov  rcx, [rbx + Q_TNLEN]
+    call .q_key
+    call .q_notnull
+    ; is the key taken?
+    lea  rdi, [rbx + Q_KEY]
+    call .hz_key_phi
+    mov  rdi, rbx
+    mov  rsi, rax
+    call .hz_find
+    mov  r12, rsi                       ; phi
+    mov  r13d, 0
+    test rax, rax
+    jz   .rw_mine
+    cmp  byte [rax + R_DEL], 0
+    jne  .rw_mine
+    mov  r13d, 1
+.rw_mine:                               ; pass 0: an earlier row of this statement with the key
+    cmp  r15d, 0
+    jne  .rw_dd
+    mov  ecx, 0
+.rw_ml:
+    cmp  ecx, [rbx + Q_NPH]
+    jae  .rw_madd
+    cmp  r12, [rbx + Q_PHIS + rcx*8]
+    je   .rw_mdup
+    inc  ecx
+    jmp  .rw_ml
+.rw_mdup:
+    mov  r13d, 1
+    jmp  .rw_dd
+.rw_madd:
+    cmp  ecx, Q_PHMAX
+    jae  .rw_mmany
+    mov  [rbx + Q_PHIS + rcx*8], r12
+    inc  dword [rbx + Q_NPH]
+.rw_dd:
+    mov  r12d, r13d
+.rw_free:
+    test r12d, r12d
+    jz   .rw_go
+    cmp  qword [rbx + Q_CONF], 1
+    je   .rw_go                         ; OR REPLACE
+    cmp  qword [rbx + Q_CONF], 2
+    je   .rw_r                          ; OR IGNORE: leave it
+    cmp  r15d, 0
+    jne  .rw_go
+    mov  eax, [rbx + Q_PK]              ; "UNIQUE constraint failed: t.c"
+    lea  rdx, [.q_s_rowid]
+    mov  ecx, 5
+    cmp  eax, -1
+    je   .rw_uq
+    imul rax, rax, C_SZ
+    mov  rdx, [rbx + Q_COLS + rax]
+    mov  rcx, [rbx + Q_COLS + rax + 8]
+.rw_uq:
+    lea  rsi, [.q_e_unique]
+    jmp  .q_fail_tc
+.rw_go:
+    cmp  r15d, 1
+    jne  .rw_r
+    call .q_rowjson
+    mov  r13, [rbx + Q_REFP]
+.rw_put:
+    mov  rdi, rbx
+    lea  rsi, [rbx + Q_KEY]
+    lea  rdx, [rbx + Q_TZ]
+    mov  rcx, r13
+    mov  r8, [rbx + Q_JB]
+    mov  r9, [rbx + Q_JLEN]
+    call .hz_put
+    cmp  eax, ERR_SEAL
+    je   .qe_seal
+    test eax, eax
+    jnz  .qe_fail
+.rw_r:
+    pop  r13
+    pop  r12
+    ret
+.rw_mmany:
+    lea  rsi, [.q_e_rows]
+    mov  rdx, 0
+    jmp  .q_fail
+.rw_long:
+    lea  rsi, [.q_e_keylong]
+    mov  rdx, 0
+    jmp  .q_fail
+
+; SELECT * | COUNT(*) | col, ... FROM t [WHERE col = v]
+.st_select:
+    call .q_next
+    mov  dword [rbx + Q_SELN], 0
+    mov  al, '*'
+    call .q_mark
+    jne  .se_count
+    call .q_next
+    mov  dword [rbx + Q_SELN], -2       ; every column
+    jmp  .se_from
+.se_count:
+    lea  rdi, [.q_k_count]
+    call .q_kw
+    jne  .se_cols
+    call .q_next
+    mov  al, '('
+    call .q_wantm
+    mov  al, '*'
+    call .q_wantm
+    mov  al, ')'
+    call .q_wantm
+    mov  dword [rbx + Q_SELN], -1
+    jmp  .se_from
+.se_cols:
+    mov  r12d, 0                        ; names now, columns once the table is known
+.se_cl:
+    cmp  r12d, 16
+    jae  .in_many
+    call .q_name
+    mov  rax, r12
+    shl  rax, 4
+    mov  [rbx + Q_KEY + 600 + rax], rsi
+    mov  [rbx + Q_KEY + 608 + rax], rcx
+    inc  r12d
+    mov  al, ','
+    call .q_mark
+    jne  .se_cld
+    call .q_next
+    jmp  .se_cl
+.se_cld:
+    mov  [rbx + Q_SELN], r12d
+.se_from:
+    lea  rdi, [.q_k_from]
+    call .q_want
+    call .q_name
+    push rsi
+    push rcx
+    call .q_schema
+    pop  rcx
+    pop  rdx
+    test eax, eax
+    jz   .se_raw
+    mov  r12d, 0
+.se_res:
+    cmp  r12d, [rbx + Q_SELN]
+    jge  .se_resd
+    mov  rax, r12
+    shl  rax, 4
+    mov  rsi, [rbx + Q_KEY + 600 + rax]
+    mov  rcx, [rbx + Q_KEY + 608 + rax]
+    call .q_colidx
+    mov  [rbx + Q_SELC + r12*4], eax
+    inc  r12d
+    jmp  .se_res
+.se_resd:
+    cmp  dword [rbx + Q_SELN], -2
+    jne  .se_wh
+    mov  eax, [rbx + Q_NCOL]
+    mov  [rbx + Q_SELN], eax
+    mov  ecx, 0
+.se_all:
+    cmp  ecx, eax
+    jae  .se_wh
+    mov  [rbx + Q_SELC + rcx*4], ecx
+    inc  ecx
+    jmp  .se_all
+.se_wh:
+    call .q_where
+    cmp  dword [rbx + Q_SELN], -1
+    sete byte [rbx + Q_NOSORT]
+    call .q_collect
+    mov  byte [rbx + Q_NOSORT], 0
+    cmp  dword [rbx + Q_SELN], -1
+    jne  .se_rows
+.se_cnt:
+    mov  rax, [rbx + Q_RN]
+    call .q_itoa
+    mov  rdi, rbx
+    call .q_out
+    mov  rdi, rbx
+    call .q_nl
+    jmp  .st_done
+.se_raw:                                ; no schema: the C build reads raw records of that type;
+    mov  dword [rbx + Q_WCOL], -1       ;  here only none (as after DROP TABLE) is answered
+    mov  dword [rbx + Q_NCOL], 0
+    call .q_collect
+    cmp  qword [rbx + Q_RN], 0
+    jne  .se_rawno
+.se_rawsk:                              ; the rest of the statement: nothing can match
+    cmp  qword [rbx + Q_TTYP], 0
+    je   .se_rawe
+    call .q_next
+    jmp  .se_rawsk
+.se_rawe:
+    cmp  dword [rbx + Q_SELN], -1
+    je   .se_cnt
+    jmp  .st_done
+.se_rawno:
+    lea  rsi, [.q_e_raw]
+    mov  rcx, [rbx + Q_TNLEN]
+    mov  rdx, [rbx + Q_TNAME]
+    jmp  .q_fail
+.se_rows:
+    mov  r12, 0
+.se_r:
+    cmp  r12, [rbx + Q_RN]
+    jae  .st_done
+    mov  rax, [rbx + Q_ROWS]
+    mov  r13, [rax + r12*8]
+    mov  r14d, 0
+.se_c:
+    cmp  r14d, [rbx + Q_SELN]
+    jae  .se_rn
+    test r14d, r14d
+    jz   .se_c1
+    mov  al, '|'
+    mov  rdi, rbx
+    call .q_outc
+.se_c1:
+    mov  eax, [rbx + Q_SELC + r14*4]
+    imul rax, rax, C_SZ
+    mov  rdx, [rbx + Q_COLS + rax]
+    mov  rcx, [rbx + Q_COLS + rax + 8]
+    mov  rdi, [r13 + R_JSON]
+    mov  esi, [r13 + R_JLEN]
+    call .q_jfield
+    mov  rdi, rbx
+    mov  rsi, rax
+    mov  rcx, rdx
+    call .q_outval
+    inc  r14d
+    jmp  .se_c
+.se_rn:
+    mov  rdi, rbx
+    call .q_nl
+    inc  r12
+    jmp  .se_r
+
+; UPDATE t SET col = v, ... [WHERE col = v]
+.st_update:
+    call .q_next
+    call .q_name
+    call .q_need_table
+    lea  rdi, [.q_k_set]
+    call .q_want
+    lea  rdi, [rbx + Q_VALS]            ; nothing set yet
+    mov  ecx, 16 * V_SZ
+    mov  al, 0
+    rep  stosb
+.up_set:
+    call .q_name
+    call .q_colidx
+    cmp  eax, [rbx + Q_PK]
+    je   .up_pk
+    push rax
+    mov  al, '='
+    call .q_wantm
+    pop  rax
+    imul rdi, rax, V_SZ
+    lea  rdi, [rbx + Q_VALS + rdi]
+    call .q_value
+    mov  al, ','
+    call .q_mark
+    jne  .up_wh
+    call .q_next
+    jmp  .up_set
+.up_wh:
+    call .q_affinity
+    call .q_where
+    call .q_collect
+    call .q_begin
+    mov  r12, 0
+.up_row:
+    cmp  r12, [rbx + Q_RN]
+    jae  .up_done
+    mov  rax, [rbx + Q_ROWS]
+    mov  r13, [rax + r12*8]
+    ; the new row: set columns new, others as they were
+    mov  qword [rbx + Q_JLEN], 0
+    mov  al, '{'
+    call .jb_c
+    mov  r14d, 0                        ; column
+    mov  r15d, 0                        ; written any
+.up_c:
+    cmp  r14d, [rbx + Q_NCOL]
+    jae  .up_cd
+    imul rax, r14, V_SZ
+    cmp  qword [rbx + Q_VALS + rax], T_NONE
+    jne  .up_new
+    imul rax, r14, C_SZ
+    mov  rdx, [rbx + Q_COLS + rax]
+    mov  rcx, [rbx + Q_COLS + rax + 8]
+    mov  rdi, [r13 + R_JSON]
+    mov  esi, [r13 + R_JLEN]
+    call .q_jfield
+    test rax, rax
+    jnz  .up_old
+    lea  rax, [.q_k_nulll]              ; absent: written as null, as the C build does
+    mov  edx, 4
+.up_old:
+    push rax
+    push rdx
+    call .up_name
+    pop  rcx
+    pop  rsi
+    call .jb_put
+    jmp  .up_cn
+.up_new:
+    imul rax, r14, C_SZ                 ; NOT NULL
+    test qword [rbx + Q_COLS + rax + 16], 2
+    jz   .up_nn
+    imul rdx, r14, V_SZ
+    cmp  qword [rbx + Q_VALS + rdx], T_NULL
+    jne  .up_nn
+    mov  rdx, [rbx + Q_COLS + rax]
+    mov  rcx, [rbx + Q_COLS + rax + 8]
+    lea  rsi, [.q_e_notnull]
+    jmp  .q_fail_tc
+.up_nn:
+    call .up_name
+    imul rdi, r14, V_SZ
+    lea  rdi, [rbx + Q_VALS + rdi]
+    call .jb_val
+.up_cn:
+    inc  r14d
+    jmp  .up_c
+.up_cd:
+    mov  al, '}'
+    call .jb_c
+    lea  rcx, [r13 + R_REF]             ; the parent: new if its column is set
+    cmp  byte [rcx], 0
+    jne  .up_ref
+    mov  ecx, 0
+.up_ref:
+    mov  eax, [rbx + Q_REFC]
+    cmp  eax, -1
+    je   .up_put
+    imul rdi, rax, V_SZ
+    lea  rdi, [rbx + Q_VALS + rdi]
+    cmp  qword [rdi], T_NONE
+    je   .up_put
+    push rcx
+    call .q_refhex
+    pop  rcx
+    mov  rcx, rax
+.up_put:
+    mov  rdi, rbx
+    mov  rsi, [r13 + R_KEY]
+    lea  rdx, [rbx + Q_TZ]
+    mov  r8, [rbx + Q_JB]
+    mov  r9, [rbx + Q_JLEN]
+    call .hz_put
+    inc  r12
+    jmp  .up_row
+.up_done:
+    call .q_end
+    jmp  .st_done
+.up_name:                               ; [","] "name": for column r14d
+    test r15d, r15d
+    jz   .un_1
+    mov  al, ','
+    call .jb_c
+.un_1:
+    mov  r15d, 1
+    imul rax, r14, C_SZ
+    mov  rsi, [rbx + Q_COLS + rax]
+    mov  rcx, [rbx + Q_COLS + rax + 8]
+    mov  edx, 0
+    call .jb_jstr
+    mov  al, ':'
+    jmp  .jb_c
+.up_pk:
+    lea  rsi, [.q_e_pkset]
+    mov  rdx, 0
+    jmp  .q_fail
+
+; DELETE FROM t [WHERE col = v]
+.st_delete:
+    call .q_next
+    lea  rdi, [.q_k_from]
+    call .q_want
+    call .q_name
+    call .q_need_table
+    call .q_where
+    call .q_collect
+    call .q_begin
+    call .q_del_rows
+    call .q_end
+    jmp  .st_done
+
+; BEGIN / COMMIT
+.st_begin:
+    call .q_next
+    cmp  byte [rbx + Q_INB], 0
+    jne  .st_done
+    mov  byte [rbx + Q_INB], 1
+    mov  rdi, rbx
+    call .hz_begin
+    jmp  .st_done
+.st_commit:
+    call .q_next
+    cmp  byte [rbx + Q_INB], 0
+    je   .st_done
+    mov  byte [rbx + Q_INB], 0
+    call .q_end
+    jmp  .st_done
+
+; ── run statements ─────────────────────────────────────────────────────────
+; .hz_sql_exec  rdi = H, rsi = text     every ';'-separated statement -> eax 0 / -1
+.hz_sql_exec:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub  rsp, 8
+    mov  rbx, rdi
+    mov  [rbx + Q_P], rsi
+%ifndef HZ_METAL
+    cmp  qword [rbx + Q_OB], 0
+    jne  .sx_ob
+    mov  rdi, rbx
+    mov  esi, 65536
+    call .hz_alloc
+    mov  [rbx + Q_OB], rax
+    mov  qword [rbx + Q_OLEN], 0
+.sx_ob:
+%endif
+    mov  [rbx + Q_RET], rsp
+    mov  ebp, 0                         ; result
+.sx_next:
+    mov  [rbx + Q_RET], rsp
+    cmp  byte [rbx + H_BAD], 0          ; a store that does not match its seal answers nothing
+    je   .sx_good
+    mov  eax, [rbx + H_BATCH]
+    mov  [rbx + Q_DEPTH], rax
+    lea  rsi, [.q_e_sealed]
+    mov  rdx, 0
+    jmp  .q_fail
+.sx_good:
+    mov  eax, [rbx + H_BATCH]
+    mov  [rbx + Q_DEPTH], rax
+    call .q_next
+    cmp  qword [rbx + Q_TTYP], 0
+    je   .sx_empty
+    ; the table name as a NUL-terminated type, once the statement names it
+    mov  byte [rbx + Q_WROTE], 0        ; 1 = a statement that changes things (metal says ok)
+    lea  rdi, [.q_k_select]
+    call .q_kw
+    je   .st_select
+    mov  byte [rbx + Q_WROTE], 1
+    lea  rdi, [.q_k_insert]
+    call .q_kw
+    je   .st_insert
+    lea  rdi, [.q_k_update]
+    call .q_kw
+    je   .st_update
+    lea  rdi, [.q_k_delete]
+    call .q_kw
+    je   .st_delete
+    lea  rdi, [.q_k_create]
+    call .q_kw
+    je   .st_create
+    lea  rdi, [.q_k_drop]
+    call .q_kw
+    je   .st_drop
+    lea  rdi, [.q_k_begin]
+    call .q_kw
+    je   .st_begin
+    lea  rdi, [.q_k_commit]
+    call .q_kw
+    je   .st_commit
+    lea  rdi, [.q_k_end]
+    call .q_kw
+    je   .st_commit
+    mov  rdx, [rbx + Q_TOK]
+    mov  rcx, [rbx + Q_TLEN]
+    lea  rsi, [.q_e_unknown]
+    jmp  .q_fail
+.st_done:
+    cmp  qword [rbx + Q_TTYP], 0        ; then ';' or the end
+    je   .sx_ok
+    lea  rsi, [.q_e_trailing]
+    mov  rdx, [rbx + Q_TOK]
+    mov  rcx, [rbx + Q_TLEN]
+    jmp  .q_fail
+.sx_ok:
+%ifdef HZ_METAL
+    cmp  byte [rbx + Q_WROTE], 0
+    je   .sx_semi
+    lea  rsi, [.hz_m_ok]
+    call .hz_puts
+%endif
+.sx_semi:
+    mov  rsi, [rbx + Q_P]               ; past a ';', on to the next statement
+    cmp  byte [rsi], ';'
+    jne  .sx_end
+    inc  qword [rbx + Q_P]
+    jmp  .sx_next
+.sx_empty:
+    mov  rsi, [rbx + Q_P]
+    cmp  byte [rsi], ';'
+    jne  .sx_end
+    inc  qword [rbx + Q_P]
+    jmp  .sx_next
+.sx_end:
+    mov  eax, ebp
+.sq_ret:
+%ifndef HZ_METAL
+    push rax
+    push rax
+    mov  rdi, rbx
+    call .q_flush_out
+    pop  rax
+    pop  rax
+%endif
+    add  rsp, 8
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  rbp
+    pop  rbx
+    ret
+
+.sql_error:
+    ; an error unwound the stack to Q_RET: show it, close what the statement opened
+    lea  rsi, [.q_m_error]
+    mov  rdi, rbx
+    call .q_outz
+    mov  rsi, [rbx + Q_ERR]
+    mov  rdi, rbx
+    call .q_outz
+    mov  rsi, [rbx + Q_TMP]
+    test rsi, rsi
+    jz   .er_nl
+    mov  rcx, [rbx + Q_TMP + 8]
+    mov  rdi, rbx
+    cmp  rcx, -1
+    jne  .er_n
+    call .q_outz
+    jmp  .er_nl
+.er_n:
+    call .q_out
+.er_nl:
+    mov  rdi, rbx
+    call .q_nl
+.er_close:
+    mov  eax, [rbx + H_BATCH]
+    cmp  rax, [rbx + Q_DEPTH]
+    jbe  .er_r
+    mov  rdi, rbx
+    call .hz_end
+    jmp  .er_close
+.er_r:
+    mov  eax, -1
+    jmp  .sq_ret
+
+; ── words and messages ─────────────────────────────────────────────────────
+.q_k_select   db 'SELECT',0
+.q_k_insert   db 'INSERT',0
+.q_k_update   db 'UPDATE',0
+.q_k_delete   db 'DELETE',0
+.q_k_create   db 'CREATE',0
+.q_k_drop     db 'DROP',0
+.q_k_begin    db 'BEGIN',0
+.q_k_commit   db 'COMMIT',0
+.q_k_end      db 'END',0
+.q_k_table    db 'TABLE',0
+.q_k_if       db 'IF',0
+.q_k_not      db 'NOT',0
+.q_k_exists   db 'EXISTS',0
+.q_k_primary  db 'PRIMARY',0
+.q_k_key      db 'KEY',0
+.q_k_null     db 'NULL',0
+.q_k_default  db 'DEFAULT',0
+.q_k_references db 'REFERENCES',0
+.q_k_or       db 'OR',0
+.q_k_replace  db 'REPLACE',0
+.q_k_ignore   db 'IGNORE',0
+.q_k_into     db 'INTO',0
+.q_k_values   db 'VALUES',0
+.q_k_from     db 'FROM',0
+.q_k_where    db 'WHERE',0
+.q_k_set      db 'SET',0
+.q_k_count    db 'COUNT',0
+.q_k_nulll    db 'null'
+.q_s_schema   db '__schema',0
+.q_s_sql      db 'sql'
+.q_s_rowid    db 'rowid'
+.q_s_jname    db '{"name":'
+.q_s_jsql     db ',"sql":'
+.q_m_error    db 'Error: ',0
+.q_e_unterm   db 'unterminated string',0
+.q_e_real     db 'real numbers are in the C build only (integers, text, NULL here)',0
+.q_e_expected db 'expected ',0
+.q_e_name     db 'expected a name',0
+.q_e_value    db 'expected a value (number, text or NULL)',0
+.q_e_full     db 'out of memory',0
+.q_e_notable  db 'no such table: ',0
+.q_e_nocol    db 'no such column',0
+.q_e_many     db 'more than 16 columns',0
+.q_e_eof      db 'unexpected end of statement',0
+.q_e_exists   db 'table already exists: ',0
+.q_e_long     db 'table name longer than 31 characters',0
+.q_e_sealed   db 'the store does not match its seal (wrong secret or altered data): nothing is read or written',0
+.q_e_write    db 'store write failed',0
+.q_e_count    db 'values do not match the columns',0
+.q_e_notnull  db 'NOT NULL constraint failed: ',0
+.q_e_unique   db 'UNIQUE constraint failed: ',0
+.q_e_rows     db 'more than 512 rows in one INSERT here (the C build has no such limit)',0
+.q_e_raw      db 'a table with no CREATE TABLE (raw records) is read by the C build only: ',0
+.q_e_keylong  db 'primary key too long',0
+.q_e_pkset    db 'SET on the primary key: DELETE and INSERT the row instead',0
+.q_e_unknown  db 'not a statement here: ',0
+.q_e_trailing db 'unexpected words after the statement: ',0

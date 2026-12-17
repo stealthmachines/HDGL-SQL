@@ -1,0 +1,211 @@
+--- a/src/hdgl_router64.asm
++++ b/src/hdgl_router64.asm
+@@ -698,7 +698,7 @@
+     je   .sh_got
+     cmp  al, 8
+     je   .sh_bs
+-    cmp  rcx, 63
++    cmp  rcx, 255
+     jge  .sh_read
+     call .com1_send
+     mov  byte [rdi], al
+@@ -823,6 +823,9 @@
+     call .sh_cmd_unseal
+     cmp  eax, 1
+     je   .sh_loop
++    call .sh_cmd_sql           ; HDGL-SQL store (hdgl_store.asm)
++    cmp  eax, 1
++    je   .sh_loop
+     mov  rsi, .sh_unknown
+     call .com1_str
+     jmp  .sh_loop
+@@ -1455,6 +1458,60 @@
+     mov  eax, 0
+     ret
+ 
++; sql ... — the HDGL-SQL store (one seal for the whole database).
++; Its code is a module on the disk (sectors 2048+, hdgl_store.bin), read in
++; on the first "sql" to 0xF00000; it reaches the runtime through a vector.
++.sh_cmd_sql:
++    mov  rdi, .sh_cmd_sql_s
++    call .sh_strcmp_word
++    test eax, eax
++    jz   .cmd_sql_no
++    push rsi
++    mov  rax, 0xF00000
++    cmp  dword [rax], 'HSQL'
++    je   .sql_go
++    mov  rax, .com1_send                ; the vector
++    mov  [0xEFF000], rax
++    mov  rax, .disk_read
++    mov  [0xEFF008], rax
++    mov  rax, .disk_write
++    mov  [0xEFF010], rax
++    mov  rax, .disk_flush
++    mov  [0xEFF018], rax
++    mov  eax, 2048                      ; the module's first sector holds its length
++    mov  rdi, 0xF00000
++    mov  cl, 1
++    call .disk_read
++    mov  rdx, 0xF00000
++    cmp  dword [rdx], 'HSQL'
++    jne  .sql_missing
++    mov  ecx, [rdx + 4]
++.sql_ld:
++    dec  ecx
++    jz   .sql_go
++    inc  eax
++    add  rdi, 512
++    push rcx
++    mov  cl, 1
++    call .disk_read
++    pop  rcx
++    jmp  .sql_ld
++.sql_go:
++    pop  rsi
++    mov  rax, 0xF00008
++    jmp  rax                            ; returns EAX to the dispatcher
++.sql_missing:
++    pop  rsi
++    mov  rsi, .sh_sql_missing
++    call .com1_str
++    mov  eax, 1
++    ret
++.cmd_sql_no:
++    mov  eax, 0
++    ret
++.sh_cmd_sql_s     db 'sql',0
++.sh_sql_missing   db 'sql: no store module on this disk (sectors 2048+)',13,10,0
++
+ .sh_cmd_help:
+     mov  rdi, .sh_cmd_help_s
+     call .sh_strcmp_word
+@@ -2155,6 +2212,80 @@
+     pop   rax
+     ret
+ 
++; ── SEAM 1: .disk_write — ATA PIO write, symmetric to .disk_read ─────────
++; EAX = LBA, CL = sector count (one sector a command), RSI = source
++.disk_write:
++    push rax
++    push rcx
++    push rdx
++    push rsi
++    ; device/head (identical to disk_read up to command byte)
++    push rax
++    movzx edx, word [.ata_base]
++    add   edx, 6
++    shr   eax, 24
++    and   al, 0x0F
++    or    al, 0xE0
++    out   dx, al
++    pop   rax
++    push  rax
++    movzx edx, word [.ata_base]
++    add   edx, 2
++    mov   al, cl          ; sector count
++    out   dx, al
++    pop   rax
++    push  rax
++    movzx edx, word [.ata_base]
++    add   edx, 3          ; LBAlo
++    out   dx, al
++    shr   eax, 8
++    inc   edx             ; LBAmid
++    out   dx, al
++    shr   eax, 8
++    inc   edx             ; LBAhi
++    out   dx, al
++    pop   rax
++    movzx edx, word [.ata_base]
++    add   edx, 7
++    mov   al, 0x30        ; WRITE SECTORS command
++    out   dx, al
++.dw_w:
++    in    al, dx
++    test  al, 0x80        ; BSY
++    jnz   .dw_w
++    test  al, 0x08        ; DRQ
++    jz    .dw_w
++    mov   ecx, 256
++    movzx edx, word [.ata_base]
++    rep   outsw           ; write 512 bytes from [RSI]
++    movzx edx, word [.ata_base]
++    add   edx, 7
++.dw_done:
++    in    al, dx          ; the drive takes the sector
++    test  al, 0x80
++    jnz   .dw_done
++    pop   rsi
++    pop   rdx
++    pop   rcx
++    pop   rax
++    ret
++
++; .disk_flush — FLUSH CACHE: the sectors are on the medium when it returns
++.disk_flush:
++    push  rax
++    push  rdx
++    movzx edx, word [.ata_base]
++    add   edx, 7
++    mov   al, 0xE7
++    out   dx, al
++.df_w:
++    in    al, dx
++    test  al, 0x80
++    jnz   .df_w
++    pop   rdx
++    pop   rax
++    ret
++
+ .ata_detect:
+     push rax
+     push rdx
+@@ -3689,7 +3820,7 @@
+     'b4096 N    Base4096 encode node',13,10,\
+     'xform N    transform field',13,10,\
+     'sectors    disk layout',13,10,\
+-    'help       this list',13,10,'boot [N]   phi-bridge + chainload drive N (default 0x81)',13,10,'advance    lk_advance: entropy ratchet, invalidate epoch',13,10,'attest     lk_commit: PCR chain step, print hash',13,10,'cap <name> lk_cap: capability token for name',13,10,'seal <msg> phi_stream_seal: AEAD-encrypt, print hex',13,10,'unseal <h> phi_stream_open: constant-time verify+decrypt',13,10,'nic        list detected router NICs',13,10,'uart       list detected serial ports',13,10,0,0
++    'help       this list',13,10,'boot [N]   phi-bridge + chainload drive N (default 0x81)',13,10,'advance    lk_advance: entropy ratchet, invalidate epoch',13,10,'attest     lk_commit: PCR chain step, print hash',13,10,'cap <name> lk_cap: capability token for name',13,10,'seal <msg> phi_stream_seal: AEAD-encrypt, print hex',13,10,'unseal <h> phi_stream_open: constant-time verify+decrypt',13,10,'nic        list detected router NICs',13,10,'uart       list detected serial ports',13,10,'sql ...    HDGL-SQL store: open <secret>|put|get|del|begin|end|stat|close|<SQL>',13,10,0,0
+ 
+ ; Command keyword strings
+ ; Router extension strings
+@@ -3768,7 +3899,7 @@
+ .sh_cmd_b4096_s   db 'b4096',0
+ .sh_cmd_xform_s   db 'xform',0
+ 
+-.sh_buf           times 64  db 0
++.sh_buf           times 256 db 0
+ .sh_dec_buf       times 24  db 0
+ 
+ ; Phi-seed table (from conscious ll_analog.c, verified)
+--- a/build.sh
++++ b/build.sh
+@@ -17,6 +17,9 @@
+ echo "[4] Runtime (32KB, 64-bit long mode, full phi-lattice + NIC/UART)..."
+ nasm -f bin src/hdgl_router64.asm -o bin/hdgl_router64.bin
+ 
++echo "[4b] HDGL-SQL store module (one seal for the whole database)..."
++nasm -f bin -D HZ_METAL -Isrc/ src/hdgl_store.asm -o bin/hdgl_store.bin
++
+ echo "[5] UEFI stub (prefers legacy)..."
+ nasm -f bin src/hdgl_uefi_stub.asm -o uefi/BOOTX64.EFI
+ 
+@@ -36,12 +39,17 @@
+ # Pad to 1MB (BIOSes that check disk size need >=1MB)
+ SIZE=$(wc -c < bin/hdgl_router64.img)
+ [ $SIZE -lt 1048576 ] && dd if=/dev/zero bs=1 count=$((1048576-SIZE)) >> bin/hdgl_router64.img 2>/dev/null
++# HDGL-SQL: store module at sector 2048 (1 MiB), the store itself from sector 4096:
++# seal (2 sectors) + 8 strands of 4 MiB. The image grows to 40 MiB (sparse).
++dd if=bin/hdgl_store.bin bs=512 seek=2048 conv=notrunc of=bin/hdgl_router64.img 2>/dev/null
++truncate -s 40M bin/hdgl_router64.img
+ 
+ echo ""
+ echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+ echo "  Artifacts:"
+ echo "    bin/hdgl_router64.img   disk / USB / CF / mSATA / SSD"
+ echo "    uefi/BOOTX64.EFI        UEFI (prefers legacy BIOS)"
++echo "    store: sql open <secret>  (module LBA 2048, store LBA 4096, 40 MiB image)"
+ echo ""
+ echo "  Flash:  dd if=bin/hdgl_router64.img of=/dev/sdX bs=512 oflag=sync"
+ echo "  QEMU:   qemu-system-x86_64 -drive file=bin/hdgl_router64.img,format=raw,if=ide \\"

@@ -47,7 +47,7 @@ MIGRATE_BIN      = hdgl_from_sqlite
 MIGRATE_BACK_SRC = hdgl_to_sqlite.c
 MIGRATE_BACK_BIN = hdgl_to_sqlite
 
-.PHONY: all shared test test-sql test-seal asm test-asm bench-asm shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
+.PHONY: all shared test test-sql test-seal asm test-asm test-asm-sql bench-asm metal-extract shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
 
 all: $(OBJDIR) $(LIB_STATIC)
 	@echo "Built: $(LIB_STATIC)"
@@ -112,13 +112,21 @@ ASM_OBJ = obj/hdgl_store_asm.o
 
 asm: $(ASM_OBJ)
 
-$(ASM_OBJ): asm/hdgl_store.asm | $(OBJDIR)
-	nasm -f elf64 -Wall -o $@ $<
+$(ASM_OBJ): asm/hdgl_store.asm asm/hdgl_sql.asm | $(OBJDIR)
+	nasm -f elf64 -Wall -Iasm/ -o $@ $<
 
 test-asm: all $(ASM_OBJ) tests/test_asm.c
 	$(CC) -O2 -std=c11 -I$(INCDIR) -o test_asm tests/test_asm.c $(ASM_OBJ) $(LIB_STATIC) $(LDFLAGS) -Wl,--wrap=clock_gettime
 	@./test_asm 9 && echo "asm tests PASS (byte-identical to C)" || (echo "asm tests FAIL"; exit 1)
 	@rm -f test_asm
+
+test-asm-sql: all $(ASM_OBJ) tests/test_asm_sql.c
+	$(CC) -O2 -std=c11 -I$(INCDIR) -o test_asm_sql tests/test_asm_sql.c $(ASM_OBJ) $(LIB_STATIC) $(LDFLAGS) -Wl,--wrap=clock_gettime
+	@./test_asm_sql 12 600 && echo "asm SQL tests PASS (same answers and rows as the C front end)" || (echo "asm SQL tests FAIL"; exit 1)
+	@rm -f test_asm_sql
+
+metal-extract: tools/hdgl_metal_extract.c
+	$(CC) $(CFLAGS) -o hdgl_metal_extract tools/hdgl_metal_extract.c
 
 bench-asm: all $(ASM_OBJ) tests/bench_asm.c
 	$(CC) $(CFLAGS) -I$(INCDIR) -o bench_asm tests/bench_asm.c $(ASM_OBJ) $(LIB_STATIC) $(LDFLAGS)
@@ -144,7 +152,7 @@ resign: tools/hdgl_resign.c all
 clean:
 	@rm -rf $(OBJDIR) $(LIB_STATIC) $(LIB_SHARED) $(TEST_BIN) $(TEST_SRC) \
 	        $(BENCH_BIN) $(BENCH_SQLITE_BIN) $(MIGRATE_BIN) $(MIGRATE_BACK_BIN) \
-	        $(SHELL_BIN) $(RESIGN_BIN) test_sql bench_sql bench_asm test_asm
+	        $(SHELL_BIN) $(RESIGN_BIN) test_sql bench_sql bench_asm test_asm test_asm_sql hdgl_metal_extract
 	@echo "Cleaned"
 
 # ============================================================================
@@ -199,6 +207,8 @@ help:
 	@echo "  make test-sql      Build + run the SQL layer tests"
 	@echo "  make test-seal     Build + run the one-seal tests (tamper, crash, old stores)"
 	@echo "  make test-asm      Hand-written asm store vs C: byte-identical files, cross-open"
+	@echo "  make test-asm-sql  SQL subset in asm vs the C front end: same answers, same rows"
+	@echo "  make metal-extract Tool: copy the store off an hdgl_router64 disk image for the C build"
 	@echo "  make bench-asm     Raw store speed, asm vs C"
 	@echo "  make shell         Build hdglsql, the sqlite3-style shell"
 	@echo "  make resign        Build hdgl_resign (carry a v0.2 store to v0.3 signing)"
