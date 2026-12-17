@@ -21,4 +21,11 @@ void hdgl_phimix(const void *key, size_t klen, const void *data, size_t dlen, ui
 void hdgl_phimix2(const void *key, size_t klen, const void *d1, size_t l1, const void *d2, size_t l2,
                   uint8_t *out, size_t olen);
 
+/* the same as hdgl_phimix2 on count inputs with one key and one d1 length,
+ * computed side by side (identical outputs, more of them per second) */
+void hdgl_phimix2_many(const void *key, size_t klen, size_t count,
+                       const uint8_t *const *d1, size_t l1,
+                       const uint8_t *const *d2, const size_t *l2,
+                       uint8_t *const *out, size_t olen);
+
 #endif

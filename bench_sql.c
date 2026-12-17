@@ -34,7 +34,8 @@ static void hdgl_side(void){
   hdgl_bind_int(sc,1,30); hdgl_bind_text(sc,2,"rome",-1); hdgl_run(sc,nop,0,0);
   t=now(); for(int i=0;i<20;i++) hdgl_run(sc,nop,0,0); double ts=(now()-t)/20*1000;
   hdgl_run(jn,nop,0,0); t=now(); for(int i=0;i<5;i++) hdgl_run(jn,nop,0,0); double tj=(now()-t)/5*1000;
-  printf("HDGL-SQL insert %7.0f rows/s | pk select text %7.0f q/s, prepared %8.0f q/s | pk update %7.0f q/s | scan+agg %6.1f ms | join+group %6.1f ms\n",(NU+NP)/ti,tpt,tpp,tup,ts,tj);
+  t=now(); for(int i=0;i<200;i++){hdgl_bind_int(up,1,1+rand()%NU);hdgl_run(up,0,0,0);hdgl_run(sc,nop,0,0);} double tm=(now()-t)/200*1000;
+  printf("HDGL-SQL insert %7.0f rows/s | pk select text %7.0f q/s, prepared %8.0f q/s | pk update %7.0f q/s | scan+agg %6.1f ms | join+group %6.1f ms | update+scan %5.2f ms\n",(NU+NP)/ti,tpt,tpp,tup,ts,tj,tm);
   hdgl_finalize(pk);hdgl_finalize(up);hdgl_finalize(sc);hdgl_finalize(jn);hdgl_close(d);free(buf);
 }
 /* ---------- SQLite ---------- */
@@ -56,7 +57,8 @@ static void sqlite_side(void){
   sqlite3_bind_int(sc,1,30); sqlite3_bind_text(sc,2,"rome",-1,SQLITE_STATIC); drain(sc);
   t=now(); for(int i=0;i<20;i++) drain(sc); double ts=(now()-t)/20*1000;
   drain(jn); t=now(); for(int i=0;i<5;i++) drain(jn); double tj=(now()-t)/5*1000;
-  printf("SQLite   insert %7.0f rows/s | pk select text %7.0f q/s, prepared %8.0f q/s | pk update %7.0f q/s | scan+agg %6.1f ms | join+group %6.1f ms\n",(NU+NP)/ti,tpt,tpp,tup,ts,tj);
+  t=now(); for(int i=0;i<200;i++){sqlite3_bind_int(up,1,1+rand()%NU);drain(up);drain(sc);} double tm=(now()-t)/200*1000;
+  printf("SQLite   insert %7.0f rows/s | pk select text %7.0f q/s, prepared %8.0f q/s | pk update %7.0f q/s | scan+agg %6.1f ms | join+group %6.1f ms | update+scan %5.2f ms\n",(NU+NP)/ti,tpt,tpp,tup,ts,tj,tm);
   sqlite3_finalize(pk);sqlite3_finalize(up);sqlite3_finalize(sc);sqlite3_finalize(jn);sqlite3_close(d);free(buf);
 }
 int main(void){

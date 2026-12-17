@@ -39,6 +39,7 @@ double zchg_phi_amplify(double x);
 
 /* Compute phi-tau hash for a path (deterministic) */
 uint64_t zchg_compute_phi_tau(const char *path, size_t path_len);
+uint64_t zchg_compute_phi_tau_from(uint64_t hash, const char *path, size_t path_len);   /* v0.3 */
 
 /* Map phi-tau hash to strand ID (0-7) */
 uint8_t zchg_phi_tau_to_strand(uint64_t phi_tau);

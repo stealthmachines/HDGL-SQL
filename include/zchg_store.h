@@ -169,6 +169,8 @@ typedef struct {
     /* v0.3: one row list per record_type, so a type scan touches only its rows */
     void                   *_types;         /* _type_list_t[], _ntypes entries */
     uint32_t                _ntypes, _types_cap;
+    void                   *_pool;          /* v0.3: signing threads (created on first big batch) */
+    void                   *_slabs;         /* v0.3: record slabs (records are freed with the store) */
 } zchg_store_t;
 
 /* ============================================================================
@@ -244,6 +246,32 @@ int  zchg_store_batch_end(zchg_store_t *store);
  */
 size_t zchg_store_type_rows(zchg_store_t *store, const char *record_type,
                             zchg_store_record_t ***out);
+
+/* zchg_store_type_version — a counter that changes whenever any row of
+ * record_type is added, changed, deleted or moved to another type. Lets a
+ * caller keep data derived from those rows and know when it is stale. */
+uint64_t zchg_store_type_version(zchg_store_t *store, const char *record_type);
+
+/* zchg_store_type_changes — the rows behind each version step since `since`
+ * (one entry per step, oldest first; a row can appear more than once; NULL
+ * means a row left the type). Returns the entry count, or (size_t)-1 when
+ * that history is no longer kept (the caller then rereads every row). */
+size_t zchg_store_type_changes(zchg_store_t *store, const char *record_type, uint64_t since,
+                               zchg_store_record_t ***out);
+
+/*
+ * zchg_store_put_phi — zchg_store_put when the caller already has
+ * zchg_store_phi_addr(key) (v0.3; saves hashing the key twice).
+ */
+int  zchg_store_put_phi(zchg_store_t *store, const char *key, uint64_t phi_addr,
+                        const char *record_type, const char *lattice_ref,
+                        const char *payload, size_t payload_len);
+/* zchg_store_put_phi_own — the same, but key and payload are malloc'd,
+ * NUL-terminated buffers that the store keeps as the record's own copies
+ * (no second copy). They are freed by the store on failure too. */
+int  zchg_store_put_phi_own(zchg_store_t *store, char *key, uint64_t phi_addr,
+                            const char *record_type, const char *lattice_ref,
+                            char *payload, size_t payload_len);
 
 /*
  * zchg_store_delete — append a tombstone for key (v0.3). The record leaves

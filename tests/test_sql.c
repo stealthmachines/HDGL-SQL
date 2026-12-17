@@ -157,6 +157,30 @@ int main(void) {
         qerr(db, "SELECT * FROM users WHERE id = ?", "hdgl_prepare");
     }
 
+    /* insert lane (plain-literal INSERTs read straight off the text) and
+       column snapshots (scans and joins) kept current across writes */
+    {
+        q(db, "CREATE TABLE cs (id INTEGER PRIMARY KEY, city TEXT, n INTEGER, r REAL)", "");
+        q(db, "INSERT INTO cs VALUES (1,'oslo',5,1.5),(2,'rome',7,-0.25),(3,'oslo',9,2.0),(4,'it''s',1,NULL)", "");
+        qerr(db, "INSERT INTO cs (id, city) VALUES (5, 'x'), (5, 'y')", "UNIQUE");   /* duplicate inside one statement: nothing written */
+        q(db, "SELECT COUNT(*) FROM cs", "4");
+        q(db, "SELECT r FROM cs WHERE id = 2", "-0.25");
+        q(db, "SELECT city FROM cs WHERE id = 4", "it's");
+        q(db, "SELECT COUNT(*), SUM(n) FROM cs WHERE n > 4 AND city = 'oslo'", "2|14");
+        q(db, "UPDATE cs SET city = 'oslo' WHERE id = 2", "");
+        q(db, "SELECT COUNT(*), SUM(n) FROM cs WHERE n > 4 AND city = 'oslo'", "3|21");
+        q(db, "DELETE FROM cs WHERE id = 1", "");
+        q(db, "SELECT COUNT(*), SUM(n) FROM cs WHERE n > 4 AND city = 'oslo'", "2|16");
+        q(db, "INSERT INTO cs VALUES (1,'oslo',100,0.5)", "");
+        q(db, "SELECT COUNT(*), SUM(n) FROM cs WHERE n > 4 AND city = 'oslo'", "3|116");
+        q(db, "CREATE TABLE cp (id INTEGER PRIMARY KEY, owner INTEGER, v INTEGER)", "");
+        q(db, "INSERT INTO cp VALUES (1,1,10),(2,2,20),(3,3,30),(4,9,40)", "");
+        q(db, "SELECT cs.city, SUM(cp.v) FROM cp JOIN cs ON cs.id = cp.owner GROUP BY cs.city", "oslo|60");
+        q(db, "UPDATE cs SET city = 'lima' WHERE id = 3", "");
+        q(db, "SELECT cs.city, SUM(cp.v) FROM cp JOIN cs ON cs.id = cp.owner GROUP BY cs.city", "lima|30;oslo|30");
+        q(db, "DROP TABLE cp; DROP TABLE cs", "");
+    }
+
     /* reopen: everything comes back from the signed strand files */
     hdgl_close(db);
     if (hdgl_open(dir, "test-secret", &db) != HDGL_OK) { printf("reopen failed\n"); return 1; }

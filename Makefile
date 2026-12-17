@@ -9,7 +9,7 @@
 
 CC        = gcc
 CFLAGS    = -Wall -Wextra -O3 -march=native -std=c11 -fPIC
-LDFLAGS   = -lm
+LDFLAGS   = -lm -pthread
 
 SRCDIR    = src
 INCDIR    = include

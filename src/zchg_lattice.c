@@ -79,6 +79,19 @@ uint64_t zchg_compute_phi_tau(const char *path, size_t path_len) {
     return hash;
 }
 
+/* v0.3: continue the same hash from a saved state, so a fixed prefix
+ * ("table/") is hashed once: zchg_compute_phi_tau_from(
+ * zchg_compute_phi_tau(a, la), b, lb) == zchg_compute_phi_tau(a ++ b). */
+uint64_t zchg_compute_phi_tau_from(uint64_t hash, const char *path, size_t path_len) {
+    const uint64_t phi_mult = 0x100000001b3ULL;
+    for (size_t i = 0; i < path_len; i++) {
+        hash ^= (uint64_t)path[i];
+        hash *= phi_mult;
+        hash = ((hash << 13) | (hash >> 51)) ^ (uint64_t)(zchg_PHI_VALUE * 1e9);
+    }
+    return hash;
+}
+
 /* Map phi-tau to strand (0-7) */
 uint8_t zchg_phi_tau_to_strand(uint64_t phi_tau) {
     /* Take lowest 3 bits: 0-7 */

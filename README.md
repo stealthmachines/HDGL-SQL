@@ -130,7 +130,10 @@ The raw store is fast; what costs time in a SQL engine is the work around it. v0
 - **Decoded rows:** the first time a row is read, its JSON is decoded once into an array in schema column order and kept on the record; a resolved column is then one array index. The store drops it when the row changes.
 - **Scan filters:** `WHERE` terms of the form `column <op> constant` (or `?`) on the scanned table are checked straight against the decoded row before any other row work; only the rest of the `WHERE` goes through the expression evaluator.
 - **Per-table row lists:** a scan touches only its own table's records.
-- **Batched writes:** each `INSERT`/`UPDATE`/`DELETE` statement is written with one `write()` per strand (`zchg_store_batch_begin/end`).
+- **Column snapshots (scans and joins):** a full scan reads its table from a per-table snapshot: every live row's decoded columns laid out column by column, text copied in (equal texts stored once), a hash of each text cell, and an integer-key map. Filters compare text by hash first and read the text only when the hashes match; a join probe on an integer primary key goes through the key map instead of the phi index. The store keeps a version counter and a change log per table (`zchg_store_type_version`, `zchg_store_type_changes`); when a table has changed, only the logged rows are reread into the snapshot (new rows appended, deleted rows marked), and the snapshot is rebuilt only when that log has been dropped (65,536 changes), a row moved to another table, or the room for new rows ran out. Single-key reads and writes never build a snapshot.
+- **Insert lane:** an `INSERT ... VALUES` whose values are all plain literals (integers, decimals, `'text'`, `NULL`, optional leading minus) is read straight off the SQL text into values, with no tokens or expression tree, then goes through the same insert code as every other `INSERT` (affinity, defaults, `NOT NULL`, duplicate checks). Anything else takes the full parser.
+- **Batched writes:** each `INSERT`/`UPDATE`/`DELETE` statement is written with one `write()` per strand (`zchg_store_batch_begin/end`). Frames staged in a statement are signed at its end, four at a time side by side (independent chains the CPU can overlap), and on worker threads when a statement stages 1024 frames or more (`HDGL_SIGN_THREADS` caps the thread count, default up to 8). Signatures are identical to signing one frame at a time.
+- **Smaller costs:** records come from slabs of 1024 (rows written together sit together), the store keeps the key and row text the SQL layer built instead of copying them (`zchg_store_put_phi_own`), and numbers are formatted and parsed without `printf`/`strtod` where the result is provably the same (checked against them on millions of random values).
 
 ### Not in v0.3
 
@@ -175,18 +178,19 @@ make clean
 
 ## Performance (v0.3 SQL vs SQLite SQL)
 
-`make bench-sql`: the same SQL through HDGL-SQL and the SQLite C API, both as SQL text per call (`hdgl_exec` / `sqlite3_exec`) and as prepared statements on both sides (`hdgl_prepare` / `sqlite3_prepare_v2`). 100 k users + 300 k posts. SQLite 3.45.1 in WAL mode, `synchronous=NORMAL`, 64 MB cache; HDGL-SQL signs every frame and writes each statement's frames before returning. Median of 3 runs on a shared 4-vCPU Xeon @ 2.3 GHz VM (numbers move ±30 % run to run there). Scan and join are prepared on both sides.
+`make bench-sql`: the same SQL through HDGL-SQL and the SQLite C API, both as SQL text per call (`hdgl_exec` / `sqlite3_exec`) and as prepared statements on both sides (`hdgl_prepare` / `sqlite3_prepare_v2`). 100 k users + 300 k posts. SQLite 3.45.1 in WAL mode, `synchronous=NORMAL`, 64 MB cache; HDGL-SQL signs every frame and writes each statement's frames before returning. Median of 5 runs on a shared 4-vCPU Xeon @ 2.3 GHz VM (single runs move ±20 % there). Scan and join are prepared on both sides.
 
 | Workload | SQLite 3.45.1 | HDGL-SQL v0.3 | |
-|----------|---------------|---------------|---|
-| `SELECT name, age FROM users WHERE id = ?`, prepared | 638 k q/s | 1.45 M q/s | **HDGL 2.3×** |
-| same, SQL text each call | 249 k q/s | 483 k q/s | **HDGL 1.9×** |
-| `UPDATE users SET age = age + 1 WHERE id = ?`, prepared | 83 k q/s | 345 k q/s | **HDGL 4.2×** |
-| `COUNT/AVG ... WHERE age > ? AND city = ?` over 100 k rows | 5.7 ms | 8.8 ms | SQLite 1.5× |
-| 300 k-row join on primary key + `GROUP BY` | 228 ms | 254 ms | SQLite 1.1× |
-| INSERT, 100 rows per statement | 682 k rows/s | 449 k rows/s | SQLite 1.5× |
+|----------|---------------|---------------|--|
+| `INSERT`, 100 rows per statement (SQL text) | 881 k rows/s | 1.07 M rows/s | **HDGL 1.2×** |
+| `SELECT name, age FROM users WHERE id = ?`, prepared | 863 k q/s | 1.13 M q/s | **HDGL 1.3×** |
+| same, SQL text each call | 370 k q/s | 551 k q/s | **HDGL 1.5×** |
+| `UPDATE users SET age = age + 1 WHERE id = ?`, prepared | 102 k q/s | 278 k q/s | **HDGL 2.7×** |
+| `COUNT/AVG ... WHERE age > ? AND city = ?` over 100 k rows | 4.4 ms | 1.3 ms | **HDGL 3.4×** |
+| 300 k-row join on primary key + `GROUP BY` | 164 ms | 67 ms | **HDGL 2.4×** |
+| one `UPDATE` by key, then the scan above, repeated | 4.5 ms per pair | 1.2 ms per pair | **HDGL 3.6×** |
 
-Plainly: anything that goes through a key (reads, updates, key joins) is faster than SQLite, because it is one hash probe plus an appended frame. Full scans and inserts are still somewhat slower: SQLite keeps rows packed in pages and runs compiled bytecode, while HDGL-SQL signs every inserted frame and scans by following one pointer per row. The raw C API (`zchg_store_get`, ~2.2 M/s on the same box) is the ceiling the SQL lane is working toward.
+Plainly: key reads and writes are one hash probe plus an appended frame. Scans and joins read column snapshots kept current from the store's change log. Inserts skip the parser for plain literals and sign frames four at a time. What this does not show: the first scan of a table after opening (or after a very large batch of changes) builds its snapshot, which costs about one ordinary row-by-row scan; and snapshots take memory (about 32 bytes per column per row, plus the text).
 
 ## SQLite Compatibility
 
@@ -294,7 +298,10 @@ Records (`zchg_store_record_t`) gain `key` (the logical key; NULL for v0.2 frame
 - `zchg_store_delete(store, key)` — v0.3: append a tombstone; the row leaves get/scan, its history stays on disk.
 - `zchg_store_frames(store, phi_addr, record_type, cb, user)` — v0.3: walk every signed frame on disk (a key's or a type's full history).
 - `zchg_store_type_rows(store, record_type, &rows)` — v0.3: read-only view of one type's row list (skip `rec->deleted`).
-- `zchg_store_batch_begin/end(store)` — v0.3: hold frames and write each strand once at the end.
+- `zchg_store_batch_begin/end(store)` — v0.3: hold frames and write each strand once at the end; held frames are signed at the end, four side by side (threads for 1024+).
+- `zchg_store_put_phi(store, key, phi, type, ref, payload, len)` / `zchg_store_put_phi_own(...)` — v0.3: put when the caller already computed the key's phi address; the `_own` form takes malloc'd key and payload as the record's own copies.
+- `zchg_store_type_version(store, record_type)` / `zchg_store_type_changes(store, record_type, since, &rows)` — v0.3: a per-type counter that moves on every change, and the rows behind each step (for keeping derived data such as column snapshots current).
+- `zchg_compute_phi_tau_from(state, tail, len)` — v0.3 (`zchg_lattice.h`): continue a phi-tau hash from the state after a known prefix (key probes hash only the primary key digits after `"table/"`).
 - `zchg_store_get(store, key)` — latest record by key.
 - `zchg_store_get_by_addr(store, phi_addr)` — latest record by phi address.
 - `zchg_store_scan(store, cb, user)` — iterate all live records.
