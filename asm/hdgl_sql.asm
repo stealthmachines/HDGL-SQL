@@ -18,7 +18,7 @@
 ;   DELETE FROM t [WHERE col = v]
 ;   BEGIN / COMMIT
 ; Values: integers, 'text' ('' for a quote), NULL. Plain SELECTs list rows
-; by primary key (numbers in number order). Each statement is one seal.
+; by primary key (numbers in number order). Each statement is one sign.
 ; Not here (the C build has them): expressions, joins, grouping, ordering
 ; words, LIMIT, real numbers.
 ; ============================================================================
@@ -2544,7 +2544,7 @@
     pop  r12
     ret
 
-; a statement is one seal (inside BEGIN ... COMMIT, the COMMIT is)
+; a statement is one sign (inside BEGIN ... COMMIT, the COMMIT is)
 .q_begin:
     mov  rdi, rbx
     jmp  .hz_begin
@@ -4364,7 +4364,7 @@
     mov  ebp, 0                         ; result
 .sx_next:
     mov  [rbx + Q_RET], rsp
-    cmp  byte [rbx + H_BAD], 0          ; a store that does not match its seal answers nothing
+    cmp  byte [rbx + H_BAD], 0          ; a store that does not match its signs answers nothing
     je   .sx_good
     mov  eax, [rbx + H_BATCH]
     mov  [rbx + Q_DEPTH], rax
@@ -4566,7 +4566,7 @@
 .q_e_eof      db 'unexpected end of statement',0
 .q_e_exists   db 'table already exists: ',0
 .q_e_long     db 'table name longer than 31 characters',0
-.q_e_sealed   db 'the store does not match its seal (wrong secret or altered data): nothing is read or written',0
+.q_e_sealed   db 'the store does not match its signs (wrong secret or altered data): nothing is read or written',0
 .q_e_write    db 'store write failed',0
 .q_e_count    db 'values do not match the columns',0
 .q_e_notnull  db 'NOT NULL constraint failed: ',0

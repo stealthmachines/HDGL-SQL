@@ -98,3 +98,19 @@ void hdgl_sub_absorb4(hdgl_sub_t *u, const uint8_t *const *q, size_t nw) {
     u[2].a = a2; u[2].b = b2; u[2].s = s2; u[3].a = a3; u[3].b = b3; u[3].s = s3;
     for (int k = 0; k < 4; k++) u[k].steps += 2 * (uint64_t)nw;
 }
+
+/* Four registers squeezed side by side: the same steps as hdgl_sub_squeeze
+ * on each, n bytes from each into out + n*k */
+void hdgl_sub_squeeze4(hdgl_sub_t *u, uint8_t *out, size_t n) {
+    uint64_t a[4], b[4], s[4];
+    for (int k = 0; k < 4; k++) { a[k] = u[k].a; b[k] = u[k].b; s[k] = u[k].s; }
+    for (size_t o = 0; o < n; o += 7) {
+        for (int k = 0; k < 4; k++) {
+            uint64_t na = a[k] + b[k]; b[k] = a[k]; a[k] = na;            /* SCALE_PHI */
+            s[k] = fold61(s[k] + (a[k] & P61));
+            s[k] = red61((__uint128_t)s[k] * s[k] + P61 - 2ULL);          /* AIR */
+            for (size_t j = 0; j < 7 && o + j < n; j++) out[n * k + o + j] = (uint8_t)(s[k] >> (8 * j));
+        }
+    }
+    for (int k = 0; k < 4; k++) { u[k].a = a[k]; u[k].b = b[k]; u[k].s = s[k]; u[k].steps += (n + 6) / 7; }
+}

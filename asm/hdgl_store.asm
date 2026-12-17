@@ -8,12 +8,12 @@
 ;
 ; It writes exactly the bytes the C build (src/zchg_store.c) writes:
 ;   strand files   v4 frames: 26-byte header + [type|ref|key|json] payload
-;   seal.hdgl      two slots, generation parity picks the slot
-; and one seal signs the entire database: every strand is one byte stream
-; taken into one keyed substrate register (its chain); the seal is the keyed
-; mix of all chain digests, strand lengths and the generation. The seal is
-; rewritten at the end of every statement. On open the whole database is
-; checked; any altered byte or a wrong secret: nothing loads, writes refused.
+;   signs.hdgl     one record per statement: its 32-byte sign
+; and every statement is signed on its own: the bytes it wrote, each strand
+; through four keyed lanes, then two nested keyed passes over the strands'
+; results and the sign before it (see ONE SIGN PER STATEMENT). On open every
+; statement is checked; any altered byte or a wrong secret: nothing loads,
+; writes refused. A statement that did not finish is cut off.
 ;
 ; The substrate (hdgl_substrate.h): ring (a,b) with SCALE_PHI (a,b)->(a+b,a),
 ; tower s -> s^2 - 2 mod 2^61-1, words of 4 bytes little end. Plainly: a
@@ -32,14 +32,14 @@
 
 ; ── state block (one open store) ────────────────────────────────────────────
 %define H_N         0       ; u32 strand count (power of two)
-%define H_BAD       4       ; u8  did not match its seal: writes refused
-%define H_ON        5       ; u8  sealing in use (a secret is set)
-%define H_DIRTY     6       ; u8  bytes written since the last seal
+%define H_BAD       4       ; u8  did not match its signs: writes refused
+%define H_ON        5       ; u8  signing in use (a secret is set)
+%define H_DIRTY     6       ; u8  bytes written since the last sign
 %define H_SECRET    8       ; ptr
 %define H_SLEN      16      ; u64
-%define H_GEN       24      ; u64 generation of the last seal
+%define H_STMT      24      ; u64 number of the last statement signed
 %define H_BATCH     32      ; u32 statement depth
-%define H_SEALFD    40      ; i64
+%define H_SEALFD    40      ; i64 signs.hdgl
 %define H_INDEX     48      ; entries[cap]: phi (8), record* (8)
 %define H_ICAP      56      ; u32
 %define H_IUSED     60      ; u32
@@ -48,7 +48,12 @@
 %define H_CHUNKS    80      ; hosted: list of mapped chunks
 %define H_TS        88      ; the running statement's time (0 = take it)
 %define H_FD        96      ; i64[64]
-%define H_CH        608     ; chain[64], 64 bytes each
+%define H_KEY       608     ; each role's four keyed lanes: 3 x 4 x 32 bytes
+%define H_VLEN      992     ; u64[64] bytes of each strand signed or being signed
+%define H_PREV      1504    ; the last statement's sign (32)
+%define H_FLEN      1536    ; u64 bytes of signs.hdgl in use
+%define H_SST       1544    ; ptr: this statement's strand passes, SS_SIZE each
+                            ; (1552..4703 free)
 %define H_WB        4704    ; wbuf[64]: ptr, len, cap (24 bytes each)
 %define H_LEN       6240    ; u64[64] strand lengths on disk
 %define H_DIR       6752    ; store directory (512)
@@ -59,14 +64,19 @@
 %define LOGCAP      65536
 %define H_SIZE      20480               ; + the SQL context (hdgl_sql.asm) at 8192
 
-; chain (64 bytes): substrate a b s steps, part[4], np, len
+; substrate register (32 bytes): a b s steps
 %define C_A 0
 %define C_B 8
 %define C_S 16
 %define C_STEPS 24
-%define C_PART 32
-%define C_NP 36
-%define C_LEN 40
+; four lanes (lane4) and a strand pass (sstrand)
+%define L_PART  128         ; bytes of an unfinished word
+%define L_NP    132
+%define L_LEN   136         ; bytes taken in
+%define S_START 144         ; where the strand's bytes start
+%define S_ON    152         ; the statement wrote this strand
+%define SS_SIZE 160
+%define SG_HDR  16          ; "HDGLSIGN", u32 version 1, u32 strands
 
 ; record (128 bytes)
 %define R_PHI   0
@@ -125,8 +135,9 @@ hz_core:                                ; scope for every .hz_ label below
                  dd (hz_end - hz_core + 511) / 512   ; +4 sectors
                  jmp  near .hz_shell    ; +8 the entry: rsi = command line -> eax
 %endif
-.hz_magic        db 'HDGLSEAL'
-.hz_sname        db 'seal.hdgl',0
+.hz_magic        db 'HDGLSIGN'
+.hz_lmagic       db 'HDGLSLOG'          ; metal: the sign log's length sector
+.hz_sname        db 'signs.hdgl',0
 .hz_names        db 'point',0,0,0,0,0,0,0,'line',0,0,0,0,0,0,0,0,'triangle',0,0,0,0
                  db 'tetrahedron',0,'pentachoron',0,'hexacross',0,0,0,'heptacube',0,0,0
                  db 'octacube',0,0,0,0
@@ -449,111 +460,287 @@ section .text
     pop  rbx
     ret
 
-; .hz_feed_many  rdi = chain*[m], rsi = data*[m], rdx = len[m], ecx = m
-;   the same bytes into each chain as .hz_chain_feed, four chains at a time
-;   (the arrays are advanced in place)
-.hz_feed_many:
+; ════════════════════════════════════════════════════════════════════════════
+; ONE SIGN PER STATEMENT
+; ════════════════════════════════════════════════════════════════════════════
+; Every statement gets its own 32-byte sign over exactly the bytes it wrote,
+; chained to the sign before it, appended to signs.hdgl. The same steps as
+; src/zchg_store.c ("one sign per statement"):
+;   strand pass   four lanes keyed (secret, INNER, lane), then (strand, start),
+;                 take the strand's bytes of the statement; 32 bytes out
+;   inner pass    four lanes keyed (secret, COMB, lane), then (number, k),
+;                 take the previous sign and each (strand, start, length, 32)
+;   outer pass    four lanes keyed (secret, OUTER, lane), then (number),
+;                 take the inner 32 bytes; their 32 bytes are the sign
+; A lane takes the zero-padded tail, the length and four blank words before
+; it is read (8 bytes a lane).
+
+; .hz_keys  rdi = H      each role's four lanes after the secret and (role, lane)
+.hz_keys:
+    push rbx
+    push rbp
+    push r12
+    mov  rbx, rdi
+    mov  ebp, 0                         ; (role - 1) * 4 + lane
+.ky_l:
+    cmp  ebp, 12
+    jae  .ky_d
+    mov  r12, rbp
+    shl  r12, 5
+    lea  r12, [rbx + H_KEY + r12]
+    mov  rdi, r12
+    call .hz_reset
+    mov  rdi, r12
+    mov  rsi, [rbx + H_SLEN]
+    call .hz_len_in
+    mov  rdi, r12
+    mov  rsi, [rbx + H_SECRET]
+    mov  rdx, [rbx + H_SLEN]
+    call .hz_absorb
+    mov  esi, ebp
+    shr  esi, 2
+    inc  esi                            ; role
+    shl  esi, 8
+    mov  eax, ebp
+    and  eax, 3                         ; lane
+    or   esi, eax
+    mov  rdi, r12
+    call .hz_len_in
+    inc  ebp
+    jmp  .ky_l
+.ky_d:
+    pop  r12
+    pop  rbp
+    pop  rbx
+    ret
+
+; .hz_l4_ptrs  rdi = lanes (4 x 32 bytes), rsi = out ptr[4]
+.hz_l4_ptrs:
+    mov  [rsi], rdi
+    lea  rax, [rdi + 32]
+    mov  [rsi + 8], rax
+    lea  rax, [rdi + 64]
+    mov  [rsi + 16], rax
+    lea  rax, [rdi + 96]
+    mov  [rsi + 24], rax
+    ret
+
+; .hz_l4_same  rdi = lanes, rsi = p, rdx = words     the same words into all four lanes
+.hz_l4_same:
+    sub  rsp, 72                        ; lane ptr[4] +0, q[4] +32
+    mov  [rsp + 32], rsi
+    mov  [rsp + 40], rsi
+    mov  [rsp + 48], rsi
+    mov  [rsp + 56], rsi
+    mov  [rsp + 64], rdx
+    mov  rsi, rsp
+    call .hz_l4_ptrs
+    mov  rdi, rsp
+    lea  rsi, [rsp + 32]
+    mov  rdx, [rsp + 64]
+    call .hz_absorb4
+    add  rsp, 72
+    ret
+
+; .hz_l4_init  rdi = L, rsi = key lanes (128 bytes), rdx = words (u64[]), ecx = count (1 or 2)
+.hz_l4_init:
+    push rbx
+    sub  rsp, 16
+    mov  rbx, rdi
+    mov  rax, [rdx]
+    mov  [rsp], rax
+    mov  rax, 0
+    cmp  ecx, 2
+    jb   .li_1
+    mov  rax, [rdx + 8]
+.li_1:
+    mov  [rsp + 8], rax
+    push rcx
+    push rcx
+    mov  rdi, rbx
+    mov  edx, 128
+    call .hz_memcpy                     ; the keyed lanes
+    pop  rcx
+    pop  rcx
+    mov  dword [rbx + L_NP], 0
+    mov  qword [rbx + L_LEN], 0
+    mov  rdi, rbx
+    mov  rsi, rsp
+    lea  edx, [rcx + rcx]               ; two words a u64
+    call .hz_l4_same
+    add  rsp, 16
+    pop  rbx
+    ret
+
+; .hz_l4_feed  rdi = L, rsi = p, rdx = n
+.hz_l4_feed:
+    push rbx
+    push r12
+    push r13
+    mov  rbx, rdi
+    mov  r12, rsi
+    mov  r13, rdx
+    add  [rbx + L_LEN], rdx
+    cmp  dword [rbx + L_NP], 0
+    je   .lf_words
+.lf_p:
+    mov  ecx, [rbx + L_NP]
+    cmp  ecx, 4
+    jae  .lf_pf
+    test r13, r13
+    jz   .lf_ret
+    mov  al, [r12]
+    mov  [rbx + L_PART + rcx], al
+    inc  dword [rbx + L_NP]
+    inc  r12
+    dec  r13
+    jmp  .lf_p
+.lf_pf:
+    mov  rdi, rbx
+    lea  rsi, [rbx + L_PART]
+    mov  edx, 1
+    call .hz_l4_same
+    mov  dword [rbx + L_NP], 0
+.lf_words:
+    mov  rdx, r13
+    shr  rdx, 2
+    jz   .lf_tail
+    mov  rdi, rbx
+    mov  rsi, r12
+    lea  rax, [rdx*4]
+    add  r12, rax
+    and  r13, 3
+    call .hz_l4_same
+.lf_tail:
+    test r13, r13
+    jz   .lf_ret
+    mov  ecx, [rbx + L_NP]
+    mov  al, [r12]
+    mov  [rbx + L_PART + rcx], al
+    inc  dword [rbx + L_NP]
+    inc  r12
+    dec  r13
+    jmp  .lf_tail
+.lf_ret:
+    pop  r13
+    pop  r12
+    pop  rbx
+    ret
+
+; .hz_l4_final  rdi = L, rsi = out32      (L unchanged)
+.hz_l4_final:
+    push rbx
+    push r12
+    push r13
+    sub  rsp, 160                       ; lanes copy +0 (128), words +128 (32)
+    mov  rbx, rdi
+    mov  r12, rsi
+    mov  rdi, rsp
+    mov  rsi, rbx
+    mov  edx, 128
+    call .hz_memcpy
+    mov  qword [rsp + 128], 0
+    mov  qword [rsp + 136], 0
+    mov  qword [rsp + 144], 0
+    mov  qword [rsp + 152], 0
+    mov  r13d, 0                        ; o
+    mov  ecx, [rbx + L_NP]
+    test ecx, ecx
+    jz   .lz_len
+    mov  eax, [rbx + L_PART]
+    mov  edx, 1                         ; keep only the np bytes: the zero-padded tail
+    shl  ecx, 3
+    shl  rdx, cl
+    dec  rdx
+    and  rax, rdx
+    mov  [rsp + 128], eax
+    mov  r13d, 4
+.lz_len:
+    mov  rax, [rbx + L_LEN]
+    mov  [rsp + 128 + r13], rax
+    mov  rdi, rsp
+    lea  rsi, [rsp + 128]
+    lea  edx, [r13 + 24]
+    shr  edx, 2
+    call .hz_l4_same
+    mov  r13d, 0
+.lz_sq:
+    mov  rdi, r13
+    shl  rdi, 5
+    add  rdi, rsp
+    lea  rsi, [r12 + r13*8]
+    mov  edx, 8
+    call .hz_squeeze
+    inc  r13d
+    cmp  r13d, 4
+    jb   .lz_sq
+    add  rsp, 160
+    pop  r13
+    pop  r12
+    pop  rbx
+    ret
+
+; .hz_sign_of  rdi = H, rsi = prev32, rdx = record body, ecx = k, r8 = strand outputs (32 k), r9 = out32
+.hz_sign_of:
     push rbx
     push rbp
     push r12
     push r13
     push r14
     push r15
-    sub  rsp, 8
+    sub  rsp, 216                       ; L +0 (160), w +160 (16), inner +176 (32), out +208
     mov  rbx, rdi
     mov  r12, rsi
     mov  r13, rdx
     mov  r14d, ecx
-    mov  ebp, 0                         ; group start
-.fm_group:
-    lea  eax, [rbp + 4]
-    cmp  eax, r14d
-    ja   .fm_rest
-    ; finish unfinished words first, so the four streams are word aligned
-    mov  r15d, 0
-.fm_align:
-    lea  ecx, [rbp + r15]
-    mov  rdi, [rbx + rcx*8]
-    mov  eax, [rdi + C_NP]
-    test eax, eax
-    jz   .fm_an
-    mov  edx, 4
-    sub  edx, eax
-    cmp  rdx, [r13 + rcx*8]
-    jbe  .fm_take
-    mov  rdx, [r13 + rcx*8]
-.fm_take:
-    mov  rsi, [r12 + rcx*8]
-    add  [r12 + rcx*8], rdx
-    sub  [r13 + rcx*8], rdx
-    call .hz_chain_feed
-.fm_an:
-    inc  r15d
-    cmp  r15d, 4
-    jb   .fm_align
-    ; common whole words (none while any chain still holds a part)
-    mov  rax, -1
-    mov  r15d, 0
-.fm_min:
-    lea  ecx, [rbp + r15]
-    mov  rdi, [rbx + rcx*8]
-    cmp  dword [rdi + C_NP], 0
-    je   .fm_m1
-    mov  eax, 0
-.fm_m1:
-    mov  rdx, [r13 + rcx*8]
-    shr  rdx, 2
-    cmp  rdx, rax
-    jae  .fm_m2
-    mov  rax, rdx
-.fm_m2:
-    inc  r15d
-    cmp  r15d, 4
-    jb   .fm_min
-    test rax, rax
-    jz   .fm_tail
-    mov  [rsp], rax
-    lea  rdi, [rbx + rbp*8]
-    lea  rsi, [r12 + rbp*8]
-    mov  rdx, rax
-    call .hz_absorb4
-    mov  rax, [rsp]
-    shl  rax, 2                         ; bytes each
-    mov  r15d, 0
-.fm_adv:
-    lea  ecx, [rbp + r15]
-    mov  rdi, [rbx + rcx*8]
-    add  [rdi + C_LEN], rax
-    add  [r12 + rcx*8], rax
-    sub  [r13 + rcx*8], rax
-    inc  r15d
-    cmp  r15d, 4
-    jb   .fm_adv
-.fm_tail:
-    mov  r15d, 0
-.fm_t:
-    lea  ecx, [rbp + r15]
-    mov  rdi, [rbx + rcx*8]
-    mov  rsi, [r12 + rcx*8]
-    mov  rdx, [r13 + rcx*8]
-    mov  qword [r13 + rcx*8], 0
-    call .hz_chain_feed
-    inc  r15d
-    cmp  r15d, 4
-    jb   .fm_t
-    add  ebp, 4
-    jmp  .fm_group
-.fm_rest:
+    mov  r15, r8
+    mov  [rsp + 208], r9
+    mov  rax, [r13]
+    mov  [rsp + 160], rax               ; the statement number
+    mov  [rsp + 168], r14               ; k
+    mov  rdi, rsp
+    lea  rsi, [rbx + H_KEY + 128]       ; COMB
+    lea  rdx, [rsp + 160]
+    mov  ecx, 2
+    call .hz_l4_init
+    mov  rdi, rsp
+    mov  rsi, r12
+    mov  edx, 32
+    call .hz_l4_feed
+    mov  ebp, 0
+.so_e:
     cmp  ebp, r14d
-    jae  .fm_ret
-    mov  rdi, [rbx + rbp*8]
-    mov  rsi, [r12 + rbp*8]
-    mov  rdx, [r13 + rbp*8]
-    call .hz_chain_feed
+    jae  .so_in
+    mov  rdi, rsp
+    imul rsi, rbp, 20
+    lea  rsi, [r13 + 12 + rsi]          ; strand, start, length
+    mov  edx, 20
+    call .hz_l4_feed
+    mov  rdi, rsp
+    mov  rsi, rbp
+    shl  rsi, 5
+    add  rsi, r15
+    mov  edx, 32
+    call .hz_l4_feed
     inc  ebp
-    jmp  .fm_rest
-.fm_ret:
-    add  rsp, 8
+    jmp  .so_e
+.so_in:
+    mov  rdi, rsp
+    lea  rsi, [rsp + 176]
+    call .hz_l4_final
+    mov  rdi, rsp
+    lea  rsi, [rbx + H_KEY + 256]       ; OUTER
+    lea  rdx, [rsp + 160]
+    mov  ecx, 1
+    call .hz_l4_init
+    mov  rdi, rsp
+    lea  rsi, [rsp + 176]
+    mov  edx, 32
+    call .hz_l4_feed
+    mov  rdi, rsp
+    mov  rsi, [rsp + 208]
+    call .hz_l4_final
+    add  rsp, 216
     pop  r15
     pop  r14
     pop  r13
@@ -562,207 +749,69 @@ section .text
     pop  rbx
     ret
 
-; ════════════════════════════════════════════════════════════════════════════
-; CHAINS AND THE ONE SEAL
-; ════════════════════════════════════════════════════════════════════════════
-
-; .hz_chain_init  rdi = H, esi = strand    reset, len(key), key, len(strand)
-.hz_chain_init:
+; .hz_sstrand_begin  rdi = H, rsi = x (sstrand), edx = strand, rcx = start
+.hz_sstrand_begin:
     push rbx
-    push r12
-    push r13
-    mov  rbx, rdi
-    mov  r12d, esi
-    mov  r13, r12
-    shl  r13, 6
-    lea  r13, [rbx + H_CH + r13]        ; the strand's chain
-    mov  rdi, r13
-    mov  ecx, 8
-    mov  rax, 0
-    rep  stosq                          ; whole chain to zero
-    mov  rdi, r13
-    call .hz_reset
-    mov  rdi, r13
-    mov  rsi, [rbx + H_SLEN]
-    call .hz_len_in
-    mov  rdi, r13
-    mov  rsi, [rbx + H_SECRET]
-    mov  rdx, [rbx + H_SLEN]
-    call .hz_absorb
-    mov  rdi, r13
-    mov  esi, r12d
-    call .hz_len_in
-    pop  r13
-    pop  r12
+    sub  rsp, 16
+    mov  rbx, rsi
+    mov  eax, edx
+    mov  [rsp], rax
+    mov  [rsp + 8], rcx
+    mov  [rbx + S_START], rcx
+    mov  byte [rbx + S_ON], 1
+    lea  rsi, [rdi + H_KEY]             ; INNER
+    mov  rdi, rbx
+    mov  rdx, rsp
+    mov  ecx, 2
+    call .hz_l4_init
+    add  rsp, 16
     pop  rbx
     ret
 
-; .hz_chain_feed  rdi = chain, rsi = p, rdx = n    a stream: words carry across calls
-.hz_chain_feed:
+; .hz_sign_take  rdi = H, esi = strand, rdx = p, rcx = n   the bytes into this statement's strand pass
+.hz_sign_take:
     push rbx
-    push r12
-    push r13
-    mov  rbx, rdi
-    mov  r12, rsi
-    mov  r13, rdx
-    add  [rbx + C_LEN], rdx
-    mov  eax, [rbx + C_NP]
-    test eax, eax
-    jz   .cf_whole
-.cf_part:
-    test r13, r13
-    jz   .cf_out
-    mov  ecx, [rbx + C_NP]
-    cmp  ecx, 4
-    jae  .cf_pfull
-    mov  al, [r12]
-    mov  [rbx + C_PART + rcx], al
-    inc  dword [rbx + C_NP]
-    inc  r12
-    dec  r13
-    jmp  .cf_part
-.cf_pfull:
-    mov  rdi, rbx
-    lea  rsi, [rbx + C_PART]
-    mov  edx, 4
-    call .hz_absorb
-    mov  dword [rbx + C_NP], 0
-.cf_whole:
-    mov  rdx, r13
-    and  rdx, -4
-    jz   .cf_rest
-    mov  rdi, rbx
-    mov  rsi, r12
-    add  r12, rdx
-    sub  r13, rdx
-    call .hz_absorb
-.cf_rest:
-    test r13, r13
-    jz   .cf_out
-    mov  ecx, [rbx + C_NP]
-    mov  al, [r12]
-    mov  [rbx + C_PART + rcx], al
-    inc  dword [rbx + C_NP]
-    inc  r12
-    dec  r13
-    jmp  .cf_rest
-.cf_out:
-    ; a part that just filled while bytes ran out stays as 4 bytes: absorb it
-    cmp  dword [rbx + C_NP], 4
-    jne  .cf_ret
-    mov  rdi, rbx
-    lea  rsi, [rbx + C_PART]
-    mov  edx, 4
-    call .hz_absorb
-    mov  dword [rbx + C_NP], 0
-.cf_ret:
-    pop  r13
-    pop  r12
-    pop  rbx
-    ret
-
-; .hz_chain_digest  rdi = chain, rsi = out20      (the chain itself unchanged)
-.hz_chain_digest:
-    push rbx
-    push r12
-    sub  rsp, 40
-    mov  rbx, rdi
-    mov  r12, rsi
-    mov  rax, [rbx + C_A]
-    mov  [rsp + C_A], rax
-    mov  rax, [rbx + C_B]
-    mov  [rsp + C_B], rax
-    mov  rax, [rbx + C_S]
-    mov  [rsp + C_S], rax
-    mov  rax, [rbx + C_STEPS]
-    mov  [rsp + C_STEPS], rax
-    mov  edx, [rbx + C_NP]
-    test edx, edx
-    jz   .cd_len
-    mov  rdi, rsp
-    lea  rsi, [rbx + C_PART]
-    call .hz_absorb                     ; the zero-padded tail
-.cd_len:
-    mov  rdi, rsp
-    mov  rsi, [rbx + C_LEN]
-    call .hz_len_in
-    mov  rdi, rsp
-    mov  rsi, r12
-    mov  edx, 20
-    call .hz_squeeze
-    add  rsp, 40
-    pop  r12
-    pop  rbx
-    ret
-
-; .hz_seal_sig  rdi = H, rsi = digests (n*20), rdx = gen, rcx = lens (u64[n]), r8 = out20
-.hz_seal_sig:
-    push rbx
-    push rbp
     push r12
     push r13
     push r14
     push r15
-    sub  rsp, 40
     mov  rbx, rdi
-    mov  r12, rsi
+    mov  r12d, esi
     mov  r13, rdx
     mov  r14, rcx
-    mov  r15, r8
-    mov  rdi, rsp
-    call .hz_reset
-    mov  rdi, rsp
-    mov  rsi, [rbx + H_SLEN]
-    call .hz_len_in
-    mov  rdi, rsp
-    mov  rsi, [rbx + H_SECRET]
-    mov  rdx, [rbx + H_SLEN]
-    call .hz_absorb
-    mov  rdi, rsp
-    mov  rsi, r13
-    call .hz_len_in
-    mov  rdi, rsp
-    mov  esi, [rbx + H_N]
-    call .hz_len_in
-    mov  ebp, 0
-.ss_l:
-    cmp  ebp, [rbx + H_N]
-    jae  .ss_d
-    mov  rdi, rsp
-    mov  rsi, [r14 + rbp*8]
-    call .hz_len_in
-    mov  rdi, rsp
-    imul rsi, rbp, 20
-    add  rsi, r12
-    mov  edx, 20
-    call .hz_absorb
-    inc  ebp
-    jmp  .ss_l
-.ss_d:
-    mov  rdi, rsp
+    cmp  byte [rbx + H_ON], 0
+    je   .gt_r
+    cmp  byte [rbx + H_BAD], 0
+    jne  .gt_r
+    test r14, r14
+    jz   .gt_r
+    imul r15, r12, SS_SIZE
+    add  r15, [rbx + H_SST]
+    cmp  byte [r15 + S_ON], 0
+    jne  .gt_f
+    mov  rdi, rbx
     mov  rsi, r15
-    mov  edx, 20
-    call .hz_squeeze
-    add  rsp, 40
+    mov  edx, r12d
+    mov  rcx, [rbx + H_VLEN + r12*8]
+    call .hz_sstrand_begin
+.gt_f:
+    mov  rdi, r15
+    mov  rsi, r13
+    mov  rdx, r14
+    call .hz_l4_feed
+    add  [rbx + H_VLEN + r12*8], r14
+    mov  byte [rbx + H_DIRTY], 1
+.gt_r:
     pop  r15
     pop  r14
     pop  r13
     pop  r12
-    pop  rbp
     pop  rbx
     ret
 
-; slot = magic 8 | gen 8 | n 4 | lens 8n | sig 20 | whole 8
-; "whole" is an unkeyed mix of the slot's other bytes: it tells a slot torn by
-; a crash during its own write (the slot before it is used) from a whole slot
-; that does not match the strands (nothing loads).
-; .hz_slot_size  edi = n -> rax
-.hz_slot_size:
-    mov  eax, edi
-    lea  rax, [rax*8 + 48]
-    ret
-
-; .hz_slot_whole  rdi = slot, rsi = slot size, rdx = out8
+; .hz_slot_whole  rdi = record, rsi = its size, rdx = out8
+;   an unkeyed mix of the record's other bytes: it tells a record torn by a
+;   crash (the last one, cut off) from a whole one that does not match
 .hz_slot_whole:
     push rbx
     push r12
@@ -787,13 +836,19 @@ section .text
     pop  rbx
     ret
 
-; .hz_seal_write  rdi = H -> eax 0 / -1    the next generation, its parity's slot
+; record: number 8 | k 4 | k x (strand 4, start 8, length 8) | sign 32 | whole 8
+%define SW_REC   0                      ; up to 12 + 20*64 + 40 = 1332
+%define SW_SD    1344                   ; 32 * 64
+%define SW_FRAME 3400
+; .hz_seal_write  rdi = H -> eax 0 / -1    the statement's sign, appended
 .hz_seal_write:
     push rbx
     push rbp
     push r12
     push r13
     push r14
+    push r15
+    sub  rsp, SW_FRAME
     mov  rbx, rdi
     mov  eax, 0
     cmp  byte [rbx + H_ON], 0
@@ -802,88 +857,270 @@ section .text
     jne  .sw_ret
     cmp  byte [rbx + H_DIRTY], 0
     je   .sw_ret
-    ; frame: digests n*20 | slot
-    mov  r12d, [rbx + H_N]
-    imul rax, r12, 20
-    mov  edi, r12d
-    call .hz_slot_size
-    mov  r13, rax                       ; slot size
-    imul rax, r12, 20
-    add  rax, r13
-    add  rax, 63
-    and  rax, -16
-    sub  rsp, rax
-    mov  r14, rax                       ; frame size
-    mov  ebp, 0
-.sw_dig:
-    cmp  ebp, r12d
-    jae  .sw_dig_d
-    mov  rdi, rbp
-    shl  rdi, 6
-    lea  rdi, [rbx + H_CH + rdi]
-    imul rsi, rbp, 20
-    add  rsi, rsp
-    call .hz_chain_digest
-    inc  ebp
-    jmp  .sw_dig
-.sw_dig_d:
-    imul r8, r12, 20
-    add  r8, rsp                        ; slot buffer
-    mov  rax, [.hz_magic]
-    mov  [r8], rax
-    mov  rax, [rbx + H_GEN]
+    mov  byte [rbx + H_DIRTY], 0
+    mov  rax, [rbx + H_STMT]
     inc  rax
-    mov  [r8 + 8], rax
-    mov  [r8 + 16], r12d
-    mov  ebp, 0
-.sw_lens:
-    cmp  ebp, r12d
-    jae  .sw_lens_d
-    mov  rdi, rbp
-    shl  rdi, 6
-    mov  rax, [rbx + H_CH + rdi + C_LEN]
-    mov  [r8 + 20 + rbp*8], rax
-    inc  ebp
-    jmp  .sw_lens
-.sw_lens_d:
-    push r8
-    push r8
-    mov  rdi, rbx
-    mov  rsi, rsp
-    add  rsi, 16                        ; digests
-    mov  rdx, [r8 + 8]
-    lea  rcx, [r8 + 20]
-    lea  rax, [r12*8 + 20]
-    add  r8, rax                        ; sig goes after the lens
-    call .hz_seal_sig
-    pop  r8
-    pop  r8
-    push r8
-    push r8
-    mov  rdi, r8                        ; the slot's whole-check
+    mov  [rsp + SW_REC], rax
+    mov  r12d, 0                        ; strand
+    mov  r13d, 0                        ; k
+.sw_s:
+    cmp  r12d, [rbx + H_N]
+    jae  .sw_sd
+    imul r15, r12, SS_SIZE
+    add  r15, [rbx + H_SST]
+    cmp  byte [r15 + S_ON], 0
+    je   .sw_n
+    imul rbp, r13, 20
+    lea  rbp, [rsp + SW_REC + 12 + rbp]
+    mov  [rbp], r12d
+    mov  rax, [r15 + S_START]
+    mov  [rbp + 4], rax
+    mov  rax, [r15 + L_LEN]
+    mov  [rbp + 12], rax
+    mov  rdi, r15
     mov  rsi, r13
-    lea  rdx, [r8 + r13 - 8]
-    call .hz_slot_whole
-    pop  r8
-    pop  r8
+    shl  rsi, 5
+    lea  rsi, [rsp + SW_SD + rsi]
+    call .hz_l4_final
+    mov  byte [r15 + S_ON], 0
+    inc  r13d
+.sw_n:
+    inc  r12d
+    jmp  .sw_s
+.sw_sd:
+    mov  eax, 0
+    test r13d, r13d
+    jz   .sw_ret
+    mov  [rsp + SW_REC + 8], r13d
+    imul r14, r13, 20
+    add  r14, 52                        ; record size
     mov  rdi, rbx
-    mov  rsi, r8
-    mov  rdx, r13
-    mov  rcx, [r8 + 8]
-    and  rcx, 1
-    imul rcx, r13                       ; offset = (gen & 1) * slot size
-    mov  r12, [r8 + 8]
+    lea  rsi, [rbx + H_PREV]
+    lea  rdx, [rsp + SW_REC]
+    mov  ecx, r13d
+    lea  r8, [rsp + SW_SD]
+    lea  r9, [rsp + SW_REC + r14 - 40]
+    call .hz_sign_of
+    lea  rdi, [rsp + SW_REC]
+    mov  rsi, r14
+    lea  rdx, [rsp + SW_REC + r14 - 8]
+    call .hz_slot_whole
+    mov  rdi, rbx
+    lea  rsi, [rsp + SW_REC]
+    mov  rdx, r14
+    mov  rcx, [rbx + H_FLEN]
     call .hz_io_seal_write              ; rdi H, rsi buf, rdx n, rcx offset
-    add  rsp, r14
     test eax, eax
     jnz  .sw_fail
-    mov  [rbx + H_GEN], r12
-    mov  byte [rbx + H_DIRTY], 0
+    add  [rbx + H_FLEN], r14
+    inc  qword [rbx + H_STMT]
+    lea  rdi, [rbx + H_PREV]
+    lea  rsi, [rsp + SW_REC + r14 - 40]
+    mov  edx, 32
+    call .hz_memcpy
     mov  eax, 0
     jmp  .sw_ret
 .sw_fail:
     mov  eax, -1
 .sw_ret:
+    add  rsp, SW_FRAME
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  rbp
+    pop  rbx
+    ret
+
+; .hz_signs_check  rdi = H, rsi = f, rdx = fl, rcx = bufs (ptr[n]), r8 = sizes (u64[n]) -> eax 1 / 0
+;   every whole record against the strands: H_VLEN = the signed lengths,
+;   H_STMT/H_PREV the last record, H_FLEN the bytes of the log in use (a torn
+;   last record left out)
+%define SC_SD    0                      ; 32 * 64
+%define SC_X     2048                   ; sstrand (160)
+%define SC_SIGN  2208
+%define SC_W     2240
+%define SC_F     2248
+%define SC_FL    2256
+%define SC_BUFS  2264
+%define SC_SIZES 2272
+%define SC_OFF   2280
+%define SC_K     2288
+%define SC_SZ    2296
+%define SC_LAST  2304
+%define SC_OK    2312
+%define SC_FRAME 2328
+.hz_signs_check:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub  rsp, SC_FRAME
+    mov  rbx, rdi
+    mov  [rsp + SC_F], rsi
+    mov  [rsp + SC_FL], rdx
+    mov  [rsp + SC_BUFS], rcx
+    mov  [rsp + SC_SIZES], r8
+    mov  qword [rsp + SC_OK], 0
+    mov  r12, rsi                       ; f
+    cmp  rdx, SG_HDR
+    jb   .gk_ret
+    mov  rax, [.hz_magic]
+    cmp  [r12], rax
+    jne  .gk_ret
+    cmp  dword [r12 + 8], 1
+    jne  .gk_ret
+    mov  eax, [rbx + H_N]
+    cmp  [r12 + 12], eax
+    jne  .gk_ret
+    mov  qword [rsp + SC_OK], 1
+    mov  qword [rsp + SC_OFF], SG_HDR
+.gk_rec:
+    mov  r13, [rsp + SC_OFF]
+    mov  rax, [rsp + SC_FL]
+    sub  rax, r13                       ; bytes left
+    jz   .gk_end
+    cmp  rax, 12
+    jb   .gk_end                        ; torn
+    mov  ecx, [r12 + r13 + 8]
+    test ecx, ecx
+    jz   .gk_zero
+    cmp  ecx, [rbx + H_N]
+    ja   .gk_zero
+    mov  [rsp + SC_K], rcx
+    imul rdx, rcx, 20
+    add  rdx, 52
+    mov  [rsp + SC_SZ], rdx
+    cmp  rax, rdx
+    jb   .gk_end                        ; torn
+    lea  rdi, [r12 + r13]
+    mov  rsi, rdx
+    lea  rdx, [rsp + SC_W]
+    call .hz_slot_whole
+    mov  rdx, [rsp + SC_SZ]
+    lea  rcx, [r12 + r13]
+    mov  rax, [rsp + SC_W]
+    cmp  rax, [rcx + rdx - 8]
+    je   .gk_whole
+    add  rdx, r13                       ; only the last may be torn
+    cmp  rdx, [rsp + SC_FL]
+    jae  .gk_end
+    jmp  .gk_no
+.gk_whole:
+    mov  rax, [rbx + H_STMT]
+    inc  rax
+    cmp  [r12 + r13], rax
+    jne  .gk_no
+    mov  qword [rsp + SC_LAST], 0
+    mov  ebp, 0                         ; entry
+.gk_e:
+    cmp  rbp, [rsp + SC_K]
+    jae  .gk_sign
+    imul r14, rbp, 20
+    add  r14, r12
+    lea  r14, [r14 + r13 + 12]          ; entry
+    mov  r15d, [r14]                    ; strand
+    cmp  r15d, [rbx + H_N]
+    jae  .gk_no
+    test ebp, ebp
+    jz   .gk_e1
+    cmp  r15, [rsp + SC_LAST]
+    jbe  .gk_no
+.gk_e1:
+    mov  [rsp + SC_LAST], r15
+    mov  rax, [r14 + 4]                 ; start
+    cmp  rax, [rbx + H_VLEN + r15*8]
+    jne  .gk_no
+    mov  rcx, [r14 + 12]                ; length
+    test rcx, rcx
+    jz   .gk_no
+    add  rax, rcx
+    jc   .gk_no
+    mov  rdx, [rsp + SC_SIZES]
+    cmp  rax, [rdx + r15*8]
+    ja   .gk_no
+    mov  rdi, rbx
+    lea  rsi, [rsp + SC_X]
+    mov  edx, r15d
+    mov  rcx, [r14 + 4]
+    call .hz_sstrand_begin
+    mov  rax, [rsp + SC_BUFS]
+    mov  rsi, [rax + r15*8]
+    add  rsi, [r14 + 4]
+    lea  rdi, [rsp + SC_X]
+    mov  rdx, [r14 + 12]
+    call .hz_l4_feed
+    lea  rdi, [rsp + SC_X]
+    mov  rsi, rbp
+    shl  rsi, 5
+    lea  rsi, [rsp + SC_SD + rsi]
+    call .hz_l4_final
+    inc  ebp
+    jmp  .gk_e
+.gk_sign:
+    mov  rdi, rbx
+    lea  rsi, [rbx + H_PREV]
+    lea  rdx, [r12 + r13]
+    mov  rcx, [rsp + SC_K]
+    lea  r8, [rsp + SC_SD]
+    lea  r9, [rsp + SC_SIGN]
+    call .hz_sign_of
+    mov  rdx, [rsp + SC_SZ]
+    lea  rsi, [r12 + r13]
+    lea  rsi, [rsi + rdx - 40]          ; the stored sign
+    mov  ecx, 0
+    mov  edx, 0
+.gk_cmp:
+    mov  al, [rsp + SC_SIGN + rcx]
+    xor  al, [rsi + rcx]
+    or   dl, al
+    inc  ecx
+    cmp  ecx, 32
+    jb   .gk_cmp
+    test dl, dl
+    jnz  .gk_no
+    mov  ebp, 0
+.gk_v:
+    cmp  rbp, [rsp + SC_K]
+    jae  .gk_next
+    imul r14, rbp, 20
+    add  r14, r12
+    lea  r14, [r14 + r13 + 12]
+    mov  r15d, [r14]
+    mov  rax, [r14 + 4]
+    add  rax, [r14 + 12]
+    mov  [rbx + H_VLEN + r15*8], rax
+    inc  ebp
+    jmp  .gk_v
+.gk_next:
+    inc  qword [rbx + H_STMT]
+    lea  rdi, [rbx + H_PREV]
+    lea  rsi, [rsp + SC_SIGN]
+    mov  edx, 32
+    call .hz_memcpy
+    mov  rax, [rsp + SC_SZ]
+    add  [rsp + SC_OFF], rax
+    jmp  .gk_rec
+.gk_zero:                               ; torn into zeros, or altered
+    mov  rax, r13
+.gk_z:
+    cmp  rax, [rsp + SC_FL]
+    jae  .gk_end
+    cmp  byte [r12 + rax], 0
+    jne  .gk_no
+    inc  rax
+    jmp  .gk_z
+.gk_no:
+    mov  qword [rsp + SC_OK], 0
+.gk_end:
+    mov  rax, [rsp + SC_OFF]
+    mov  [rbx + H_FLEN], rax
+.gk_ret:
+    mov  rax, [rsp + SC_OK]
+    add  rsp, SC_FRAME
+    pop  r15
     pop  r14
     pop  r13
     pop  r12
@@ -1401,10 +1638,10 @@ section .text
     ret
 
 ; ════════════════════════════════════════════════════════════════════════════
-; WRITING  (strand buffers, statements, the seal)
+; WRITING  (strand buffers, statements, their signs)
 ; ════════════════════════════════════════════════════════════════════════════
 
-; .hz_wb_flush  rdi = H, esi = strand -> eax    write the buffer, take it into the chain
+; .hz_wb_flush  rdi = H, esi = strand -> eax    write the buffer, take it into the statement's sign
 .hz_wb_flush:
     push rbx
     push r12
@@ -1416,15 +1653,11 @@ section .text
     mov  eax, 0
     cmp  qword [r13 + 8], 0
     je   .wf_ret
-    cmp  byte [rbx + H_ON], 0
-    je   .wf_write
-    mov  rdi, r12
-    shl  rdi, 6
-    lea  rdi, [rbx + H_CH + rdi]
-    mov  rsi, [r13]
-    mov  rdx, [r13 + 8]
-    call .hz_chain_feed
-    mov  byte [rbx + H_DIRTY], 1
+    mov  rdi, rbx
+    mov  esi, r12d
+    mov  rdx, [r13]
+    mov  rcx, [r13 + 8]
+    call .hz_sign_take
 .wf_write:
     mov  rdi, rbx
     mov  esi, r12d
@@ -1438,69 +1671,13 @@ section .text
     pop  rbx
     ret
 
-; .hz_flush_all  rdi = H -> eax      every strand (chains fed four at a time), then the seal
+; .hz_flush_all  rdi = H -> eax      every strand, then the statement's sign
 .hz_flush_all:
     push rbx
-    push rbp
     push r12
     push r13
-    push r14
-    sub  rsp, 1536                      ; chain*[64], data*[64], len[64]
     mov  rbx, rdi
     mov  r13d, 0                        ; result
-    cmp  byte [rbx + H_ON], 0
-    je   .fa_plain
-    cmp  byte [rbx + H_BAD], 0
-    jne  .fa_plain
-    mov  r14d, 0                        ; m
-    mov  r12d, 0
-.fa_col:
-    cmp  r12d, [rbx + H_N]
-    jae  .fa_feed
-    imul rax, r12, 24
-    lea  rax, [rbx + H_WB + rax]
-    mov  rcx, [rax + 8]
-    test rcx, rcx
-    jz   .fa_cn
-    mov  [rsp + 1024 + r14*8], rcx
-    mov  rcx, [rax]
-    mov  [rsp + 512 + r14*8], rcx
-    mov  rcx, r12
-    shl  rcx, 6
-    lea  rcx, [rbx + H_CH + rcx]
-    mov  [rsp + r14*8], rcx
-    inc  r14d
-.fa_cn:
-    inc  r12d
-    jmp  .fa_col
-.fa_feed:
-    test r14d, r14d
-    jz   .fa_seal
-    mov  rdi, rsp
-    lea  rsi, [rsp + 512]
-    lea  rdx, [rsp + 1024]
-    mov  ecx, r14d
-    call .hz_feed_many
-    mov  byte [rbx + H_DIRTY], 1
-    mov  r12d, 0
-.fa_wr:
-    cmp  r12d, [rbx + H_N]
-    jae  .fa_seal
-    imul rbp, r12, 24
-    lea  rbp, [rbx + H_WB + rbp]
-    mov  rcx, [rbp + 8]
-    test rcx, rcx
-    jz   .fa_wn
-    mov  rdi, rbx
-    mov  esi, r12d
-    mov  rdx, [rbp]
-    call .hz_io_append
-    or   r13d, eax
-    mov  qword [rbp + 8], 0
-.fa_wn:
-    inc  r12d
-    jmp  .fa_wr
-.fa_plain:
     mov  r12d, 0
 .fa_l:
     cmp  r12d, [rbx + H_N]
@@ -1515,11 +1692,8 @@ section .text
     mov  rdi, rbx
     call .hz_seal_write
     or   eax, r13d
-    add  rsp, 1536
-    pop  r14
     pop  r13
     pop  r12
-    pop  rbp
     pop  rbx
     ret
 
@@ -1538,7 +1712,7 @@ section .text
     add  rax, r14
     cmp  rax, [r13 + 16]
     jbe  .wr_fit
-    cmp  qword [r13 + 8], 0             ; a full buffer is written early, unsealed
+    cmp  qword [r13 + 8], 0             ; a full buffer is written early, unsigned
     je   .wr_big
     mov  rdi, rbx
     mov  esi, r12d
@@ -1753,142 +1927,23 @@ section .text
     ret
 
 ; ════════════════════════════════════════════════════════════════════════════
-; BOOT  (check the one seal, load the lattice)
+; BOOT  (check every statement's sign, load the lattice)
 ; ════════════════════════════════════════════════════════════════════════════
-;   a seal matches     cut off any unsealed tail, load
-;   sealed, no match   load nothing, refuse writes
-;   no seal, empty     a new store: write the first seal
-;   no seal, frames    not sealed by any build: refused (open it once with the
-;                      C build, which checks old signed frames and seals them)
+;   signs match          cut off any unsigned tail (an unfinished statement), load
+;   no signed statement  strands empty: a new store; strands holding new frames
+;                        while signs.hdgl was begun: the first statement did not
+;                        finish, cut off; anything else: refused (a store from
+;                        before the signs: open it once with the C build, which
+;                        checks the old seal or signatures and signs it)
+;   no match             load nothing, refuse writes
 
-; .hz_check_slot  rdi = H, rsi = slot, rdx = bufs (ptr[n]), rcx = sizes (u64[n]) -> eax 1 match
-.hz_check_slot:
-    push rbx
-    push rbp
-    push r12
-    push r13
-    push r14
-    push r15
-    mov  rbx, rdi
-    mov  r12, rsi
-    mov  r13, rdx
-    mov  r14, rcx
-    mov  eax, 0
-    mov  rcx, [.hz_magic]
-    cmp  [r12], rcx
-    jne  .ck_ret
-    mov  ecx, [rbx + H_N]
-    cmp  [r12 + 16], ecx
-    jne  .ck_ret
-    mov  ebp, 0
-.ck_len:
-    cmp  ebp, [rbx + H_N]
-    jae  .ck_chains
-    mov  rcx, [r12 + 20 + rbp*8]
-    cmp  rcx, [r14 + rbp*8]
-    ja   .ck_ret                        ; a sealed length past the end of the strand
-    inc  ebp
-    jmp  .ck_len
-.ck_chains:
-    sub  rsp, 1536                      ; chain*[64], data*[64], len[64]
-    mov  ebp, 0
-.ck_feed:
-    cmp  ebp, [rbx + H_N]
-    jae  .ck_many
-    mov  rdi, rbx
-    mov  esi, ebp
-    call .hz_chain_init
-    mov  rdi, rbp
-    shl  rdi, 6
-    lea  rdi, [rbx + H_CH + rdi]
-    mov  [rsp + rbp*8], rdi
-    mov  rsi, [r13 + rbp*8]
-    mov  [rsp + 512 + rbp*8], rsi
-    mov  rdx, [r12 + 20 + rbp*8]
-    mov  [rsp + 1024 + rbp*8], rdx
-    inc  ebp
-    jmp  .ck_feed
-.ck_many:
-    mov  rdi, rsp
-    lea  rsi, [rsp + 512]
-    lea  rdx, [rsp + 1024]
-    mov  ecx, [rbx + H_N]
-    call .hz_feed_many
-    add  rsp, 1536
-.ck_sig:
-    mov  r15d, [rbx + H_N]
-    imul rax, r15, 20
-    add  rax, 47
-    and  rax, -16
-    sub  rsp, rax
-    push rax
-    push rax
-    mov  ebp, 0
-.ck_dig:
-    cmp  ebp, r15d
-    jae  .ck_mix
-    mov  rdi, rbp
-    shl  rdi, 6
-    lea  rdi, [rbx + H_CH + rdi]
-    imul rsi, rbp, 20
-    lea  rsi, [rsp + 16 + rsi]
-    call .hz_chain_digest
-    inc  ebp
-    jmp  .ck_dig
-.ck_mix:
-    imul r8, r15, 20
-    lea  r8, [rsp + 16 + r8]            ; computed signature (20)
-    mov  rdi, rbx
-    lea  rsi, [rsp + 16]
-    mov  rdx, [r12 + 8]
-    lea  rcx, [r12 + 20]
-    push r8
-    push r8
-    call .hz_seal_sig
-    pop  r8
-    pop  r8
-    lea  rsi, [r12 + 20 + r15*8]        ; stored signature
-    mov  ecx, 0
-    mov  edx, 0
-.ck_cmp:
-    mov  al, [r8 + rcx]
-    sub  al, [rsi + rcx]
-    or   dl, al
-    inc  ecx
-    cmp  ecx, 20
-    jb   .ck_cmp
-    pop  rax
-    pop  rax
-    add  rsp, rax
-    mov  eax, 0
-    test dl, dl
-    jnz  .ck_ret
-    mov  rax, [r12 + 8]
-    mov  [rbx + H_GEN], rax
-    mov  ebp, 0
-.ck_set:
-    cmp  ebp, r15d
-    jae  .ck_yes
-    mov  rax, [r12 + 20 + rbp*8]
-    mov  [r14 + rbp*8], rax             ; the sealed length becomes the length
-    inc  ebp
-    jmp  .ck_set
-.ck_yes:
-    mov  eax, 1
-.ck_ret:
-    pop  r15
-    pop  r14
-    pop  r13
-    pop  r12
-    pop  rbp
-    pop  rbx
-    ret
-
-%define BT_SIZE   512
-%define BT_MAP    1024
-%define BT_SLOTS  1536
-%define BT_FLAGS  2656                  ; present[2], whole[2]
-%define BT_FRAME  2680
+%define BT_SIZE   512                   ; u64[64] strand bytes
+%define BT_MAP    1024                  ; u64[64] bytes mapped
+%define BT_END    1536                  ; u64[64] most bytes any record names (metal reads this much)
+%define BT_F      2048                  ; signs.hdgl
+%define BT_FL     2056
+%define BT_HDR    2064                  ; 16
+%define BT_FRAME  2088
 ; .hz_boot  rdi = H -> eax 0 / -1
 .hz_boot:
     push rbx
@@ -1897,77 +1952,88 @@ section .text
     push r13
     push r14
     push r15
-    sub  rsp, BT_FRAME                  ; bufs, sizes, mapped sizes, two slots, flags
+    sub  rsp, BT_FRAME
     mov  rbx, rdi
-    mov  edi, [rbx + H_N]
-    call .hz_slot_size
-    mov  r15, rax                       ; slot size
-    lea  rdi, [rsp + BT_SLOTS]
-    mov  ecx, (BT_FRAME - BT_SLOTS) / 8
+    mov  rdi, rsp
+    mov  ecx, BT_FRAME / 8
     mov  rax, 0
     rep  stosq
-    ; the seal's two slots (none without a secret)
+    mov  qword [rbx + H_STMT], 0
+    mov  qword [rbx + H_FLEN], 0
+    lea  rdi, [rbx + H_PREV]
+    mov  ecx, 4
+    rep  stosq
+    lea  rdi, [rbx + H_VLEN]
+    mov  ecx, 64
+    rep  stosq
     cmp  byte [rbx + H_ON], 0
     je   .bt_strands
     mov  rdi, rbx
-    lea  rsi, [rsp + BT_SLOTS]
-    lea  rdx, [r15 + r15]
-    call .hz_io_seal_read               ; rax = bytes read
+    call .hz_keys
+    mov  esi, [rbx + H_N]
+    imul esi, esi, SS_SIZE
+    mov  r12, rsi
+    mov  rdi, rbx
+    call .hz_alloc
+    test rax, rax
+    jz   .bt_err
+    mov  [rbx + H_SST], rax
+    mov  rdi, rax
+    mov  rcx, r12
+    mov  eax, 0
+    rep  stosb
+    mov  rdi, rbx
+    lea  rsi, [rsp + BT_FL]
+    call .hz_io_signs_load
+    mov  [rsp + BT_F], rax
+    ; the most bytes each strand's records name (metal reads no more)
     mov  r12, rax
-    mov  rcx, [.hz_magic]
-    cmp  r12, r15
-    jb   .bt_s1
-    cmp  [rsp + BT_SLOTS], rcx
-    jne  .bt_s1
-    mov  byte [rsp + BT_FLAGS], 1
-    lea  rdi, [rsp + BT_SLOTS]
-    mov  rsi, r15
-    lea  rdx, [rsp + BT_FLAGS + 8]      ; scratch: the computed check
-    call .hz_slot_whole
-    mov  rax, [rsp + BT_FLAGS + 8]
-    lea  rcx, [rsp + BT_SLOTS + r15 - 8]
-    cmp  rax, [rcx]
-    jne  .bt_s1
-    mov  byte [rsp + BT_FLAGS + 2], 1
-.bt_s1:
-    mov  rcx, [.hz_magic]
-    lea  rax, [r15 + r15]
-    cmp  r12, rax
+    mov  r13, SG_HDR
+    cmp  qword [rsp + BT_FL], SG_HDR
     jb   .bt_strands
-    cmp  [rsp + BT_SLOTS + r15], rcx
-    jne  .bt_strands
-    mov  byte [rsp + BT_FLAGS + 1], 1
-    lea  rdi, [rsp + BT_SLOTS + r15]
-    mov  rsi, r15
-    lea  rdx, [rsp + BT_FLAGS + 8]
-    call .hz_slot_whole
-    mov  rax, [rsp + BT_FLAGS + 8]
-    lea  rcx, [rsp + BT_SLOTS + r15]
-    cmp  rax, [rcx + r15 - 8]
-    jne  .bt_strands
-    mov  byte [rsp + BT_FLAGS + 3], 1
+.bt_pw:
+    mov  rax, [rsp + BT_FL]
+    sub  rax, r13
+    cmp  rax, 12
+    jb   .bt_strands
+    mov  ecx, [r12 + r13 + 8]
+    test ecx, ecx
+    jz   .bt_strands
+    cmp  ecx, [rbx + H_N]
+    ja   .bt_strands
+    imul r14, rcx, 20
+    add  r14, 52
+    cmp  rax, r14
+    jb   .bt_strands
+    mov  ebp, 0
+.bt_pe:
+    cmp  ebp, ecx
+    jae  .bt_pn
+    imul rdx, rbp, 20
+    add  rdx, r12
+    lea  rdx, [rdx + r13 + 12]
+    mov  r15d, [rdx]
+    cmp  r15d, [rbx + H_N]
+    jae  .bt_pc
+    mov  rax, [rdx + 4]
+    add  rax, [rdx + 12]
+    cmp  rax, [rsp + BT_END + r15*8]
+    jbe  .bt_pc
+    mov  [rsp + BT_END + r15*8], rax
+.bt_pc:
+    inc  ebp
+    jmp  .bt_pe
+.bt_pn:
+    add  r13, r14
+    jmp  .bt_pw
 .bt_strands:
-    ; every strand's bytes (metal reads up to the longest sealed length)
     mov  ebp, 0
 .bt_rd:
     cmp  ebp, [rbx + H_N]
     jae  .bt_check
-    mov  rdx, 0                         ; most bytes any slot seals in this strand
-    cmp  byte [rsp + BT_FLAGS], 0
-    je   .bt_m1
-    mov  rdx, [rsp + BT_SLOTS + 20 + rbp*8]
-.bt_m1:
-    cmp  byte [rsp + BT_FLAGS + 1], 0
-    je   .bt_m2
-    lea  rax, [rsp + BT_SLOTS + 20]
-    add  rax, r15
-    mov  rax, [rax + rbp*8]
-    cmp  rax, rdx
-    jbe  .bt_m2
-    mov  rdx, rax
-.bt_m2:
     mov  rdi, rbx
     mov  esi, ebp
+    mov  rdx, [rsp + BT_END + rbp*8]
     lea  rcx, [rsp + BT_SIZE + rbp*8]
     call .hz_io_load                    ; rax = buffer, size at [rcx]
     mov  [rsp + rbp*8], rax
@@ -1978,72 +2044,71 @@ section .text
 .bt_check:
     cmp  byte [rbx + H_ON], 0
     je   .bt_load
-    ; the newest whole slot, and only it
-    mov  r12d, -1
-    cmp  byte [rsp + BT_FLAGS + 2], 0
-    je   .bt_w1
-    mov  r12d, 0
-.bt_w1:
-    cmp  byte [rsp + BT_FLAGS + 3], 0
-    je   .bt_wpick
-    cmp  r12d, 0
-    jne  .bt_w1take
-    mov  rax, [rsp + BT_SLOTS + 8]
-    lea  rcx, [rsp + BT_SLOTS + 8]
-    cmp  [rcx + r15], rax
-    jbe  .bt_wpick
-.bt_w1take:
-    mov  r12d, 1
-.bt_wpick:
-    cmp  r12d, -1
-    je   .bt_nowhole
-    mov  rsi, r12
-    imul rsi, r15
-    lea  rsi, [rsp + BT_SLOTS + rsi]
-    lea  rdx, [rsp]
-    lea  rcx, [rsp + BT_SIZE]
+    cmp  qword [rsp + BT_FL], SG_HDR
+    jb   .bt_nosign
     mov  rdi, rbx
-    call .hz_check_slot
+    mov  rsi, [rsp + BT_F]
+    mov  rdx, [rsp + BT_FL]
+    lea  rcx, [rsp]
+    lea  r8, [rsp + BT_SIZE]
+    call .hz_signs_check
     test eax, eax
-    jnz  .bt_ok
-    jmp  .bt_bad
-.bt_nowhole:
-    cmp  word [rsp + BT_FLAGS], 0
-    jne  .bt_bad
-    ; no seal: new only if every strand is empty
+    jz   .bt_bad
+    cmp  qword [rbx + H_STMT], 0
+    je   .bt_nosign
     mov  ebp, 0
-.bt_empty:
+.bt_vl:
     cmp  ebp, [rbx + H_N]
-    jae  .bt_new
+    jae  .bt_log
+    mov  rax, [rbx + H_VLEN + rbp*8]
+    mov  [rsp + BT_SIZE + rbp*8], rax   ; the signed length becomes the length
+    inc  ebp
+    jmp  .bt_vl
+.bt_nosign:
+    ; no signed statement: strands empty, or the first statement unfinished
+    mov  ebp, 0
+.bt_ns:
+    cmp  ebp, [rbx + H_N]
+    jae  .bt_log
     cmp  qword [rsp + BT_SIZE + rbp*8], 0
-    jne  .bt_bad
+    je   .bt_nsn
+    cmp  qword [rsp + BT_FL], SG_HDR
+    jb   .bt_bad                        ; frames and no sign log: refused
+    mov  rax, [rsp + rbp*8]
+    test rax, rax
+    jz   .bt_bad
+    cmp  byte [rax], SF_VER
+    jne  .bt_bad                        ; frames from before the signs
+    mov  qword [rsp + BT_SIZE + rbp*8], 0
+.bt_nsn:
     inc  ebp
-    jmp  .bt_empty
-.bt_new:
-    mov  ebp, 0
-.bt_ni:
-    cmp  ebp, [rbx + H_N]
-    jae  .bt_nseal
+    jmp  .bt_ns
+.bt_log:
+    mov  rax, [rbx + H_FLEN]
+    cmp  [rsp + BT_FL], rax
+    jbe  .bt_hdr
     mov  rdi, rbx
-    mov  esi, ebp
-    call .hz_chain_init
-    inc  ebp
-    jmp  .bt_ni
-.bt_nseal:
-    mov  qword [rbx + H_GEN], 0
-    mov  byte [rbx + H_DIRTY], 1
+    mov  rsi, rax
+    call .hz_io_signs_cut               ; a torn record
+.bt_hdr:
+    cmp  qword [rbx + H_FLEN], SG_HDR
+    jae  .bt_cut
+    mov  rax, [.hz_magic]
+    mov  [rsp + BT_HDR], rax
+    mov  dword [rsp + BT_HDR + 8], 1
+    mov  eax, [rbx + H_N]
+    mov  [rsp + BT_HDR + 12], eax
     mov  rdi, rbx
-    call .hz_seal_write                 ; the first seal
-    mov  r12d, eax
-    jmp  .bt_free
-.bt_bad:
-    mov  byte [rbx + H_BAD], 1
-    mov  r12d, 0
-    jmp  .bt_free
-.bt_ok:
-    ; cut any unsealed tail, then load
-    mov  ebp, 0
+    lea  rsi, [rsp + BT_HDR]
+    mov  edx, SG_HDR
+    mov  ecx, 0
+    call .hz_io_seal_write
+    test eax, eax
+    jnz  .bt_err
+    mov  qword [rbx + H_FLEN], SG_HDR
 .bt_cut:
+    mov  ebp, 0
+.bt_ct:
     cmp  ebp, [rbx + H_N]
     jae  .bt_load
     mov  rdi, rbx
@@ -2051,7 +2116,7 @@ section .text
     mov  rdx, [rsp + BT_SIZE + rbp*8]
     call .hz_io_truncate
     inc  ebp
-    jmp  .bt_cut
+    jmp  .bt_ct
 .bt_load:
     mov  ebp, 0
 .bt_ld:
@@ -2065,6 +2130,8 @@ section .text
     mov  rcx, rax
     test rdx, rdx
     jz   .bt_ldn
+    test rcx, rcx
+    jz   .bt_ldn
     call .hz_load_strand
 .bt_ldn:
     inc  ebp
@@ -2072,18 +2139,29 @@ section .text
 .bt_loaded:
     mov  byte [rbx + H_DIRTY], 0
     mov  r12d, 0
+    jmp  .bt_free
+.bt_bad:
+    mov  byte [rbx + H_BAD], 1
+    mov  r12d, 0
+    jmp  .bt_free
+.bt_err:
+    mov  r12d, -1
 .bt_free:
     mov  ebp, 0
 .bt_fr:
     cmp  ebp, [rbx + H_N]
-    jae  .bt_ret
+    jae  .bt_ffr
     mov  rdi, rbx
     mov  rsi, [rsp + rbp*8]
     mov  rdx, [rsp + BT_MAP + rbp*8]
     call .hz_io_unload
     inc  ebp
     jmp  .bt_fr
-.bt_ret:
+.bt_ffr:
+    mov  rdi, rbx
+    mov  rsi, [rsp + BT_F]
+    mov  rdx, [rsp + BT_FL]
+    call .hz_io_unload
     mov  eax, r12d
     add  rsp, BT_FRAME
     pop  r15
@@ -2169,7 +2247,7 @@ section .text
 .hz_flush:
     jmp  .hz_flush_all
 
-; .hz_state  rdi = H -> eax 1 sealed and matching, 0 no seal, -1 refused
+; .hz_state  rdi = H -> eax 1 signed and matching, 0 no secret, -1 refused
 .hz_state:
     mov  eax, 0
     cmp  byte [rdi + H_ON], 0
@@ -2310,13 +2388,16 @@ section .text
 ; METAL I/O  (hdgl_router64: no OS, no libc; strands live in disk sectors)
 ; ════════════════════════════════════════════════════════════════════════════
 ; Disk layout (512-byte sectors, LBA28 on the boot disk's ATA channel):
-;   HZ_LBA            seal: two sectors (both slots)
+;   HZ_LBA            the sign log's length ('HDGLSLOG', u64)
 ;   HZ_LBA + 8 + s*HZ_SPS   strand s, HZ_SPS sectors (4 MiB) each
-; A strand's length is the length its seal names: bytes past it are an
+;   HZ_SLOG           signs.hdgl, 4 MiB
+; A strand's length is the length its signs name: bytes past it are an
 ; unfinished statement and are written over by the next one.
 ; Memory: the store's state at HZ_MEM, its arena up to HZ_MEM_END.
 %define HZ_LBA      4096
 %define HZ_SPS      8192
+%define HZ_SLOG     (HZ_LBA + 8 + 8 * HZ_SPS)   ; the sign log, after the 8 strands
+%define HZ_SLOG_MAX (8192 * 512)                ; 4 MiB
 %define HZ_MEM      0x1000000
 %define HZ_ARENA    0x1010000
 %define HZ_MEM_END  0x3E00000
@@ -2345,7 +2426,7 @@ section .text
     ret
 .hz_io_unload:
     ret
-.hz_io_truncate:                        ; the length is the seal's
+.hz_io_truncate:                        ; the length is the signs'
     ret
 
 ; .hz_rtc_bcd  al = CMOS register -> eax binary
@@ -2569,7 +2650,7 @@ section .text
     mov  eax, 0
     ret
 
-; .hz_io_load  rdi = H, esi = strand, rdx = bytes the seal names (most), rcx = &size -> rax buffer
+; .hz_io_load  rdi = H, esi = strand, rdx = bytes the signs name (most), rcx = &size -> rax buffer
 .hz_io_load:
     push rbx
     push r12
@@ -2582,7 +2663,7 @@ section .text
     mov  qword [r14], 0
     test r13, r13
     jnz  .ml_read
-    ; nothing sealed: does the strand hold frames anyway? (then it is refused)
+    ; nothing signed: does the strand hold frames anyway?
     mov  esi, r12d
     call .hz_strand_lba
     mov  eax, edi
@@ -2652,29 +2733,95 @@ section .text
     pop  rbx
     ret
 
-; .hz_io_seal_write  rdi = H, rsi = buf, rdx = n, rcx = offset -> eax   then the disk's cache
+; The sign log: HZ_SLOG on, its length in the sector at HZ_LBA ('HDGLSLOG',
+; u64), written after the record it covers. A record past the length is an
+; unfinished statement.
+; .hz_io_signs_load  rdi = H, rsi = &size -> rax buffer (0 if empty)
+.hz_io_signs_load:
+    push rbx
+    push r12
+    push r13
+    mov  rbx, rdi
+    mov  r13, rsi
+    mov  qword [r13], 0
+    mov  eax, HZ_LBA
+    call .hz_sec_read
+    mov  rax, [HZ_BOUNCE]
+    cmp  rax, [.hz_lmagic]
+    jne  .sl_none
+    mov  r12, [HZ_BOUNCE + 8]
+    test r12, r12
+    jz   .sl_none
+    mov  rax, HZ_SLOG_MAX
+    cmp  r12, rax
+    jbe  .sl_fit
+    mov  r12, rax
+.sl_fit:
+    mov  rdi, rbx
+    mov  rsi, r12
+    call .hz_alloc
+    test rax, rax
+    jz   .sl_none
+    push rax
+    push rax
+    mov  edi, HZ_SLOG
+    mov  rsi, 0
+    mov  rdx, rax
+    mov  rcx, r12
+    call .hz_disk_get
+    pop  rax
+    pop  rax
+    mov  [r13], r12
+    jmp  .sl_ret
+.sl_none:
+    mov  eax, 0
+.sl_ret:
+    pop  r13
+    pop  r12
+    pop  rbx
+    ret
+
+; .hz_io_signs_len  rsi = length      the length sector, then the disk's cache
+.hz_io_signs_len:
+    sub  rsp, 24
+    mov  rax, [.hz_lmagic]
+    mov  [rsp], rax
+    mov  [rsp + 8], rsi
+    mov  edi, HZ_LBA
+    mov  rsi, 0
+    mov  rdx, rsp
+    mov  ecx, 16
+    call .hz_disk_put
+    call V_FLUSH
+    add  rsp, 24
+    ret
+
+; .hz_io_signs_cut  rdi = H, rsi = length
+.hz_io_signs_cut:
+    jmp  .hz_io_signs_len
+
+; .hz_io_seal_write  rdi = H, rsi = buf, rdx = n, rcx = offset -> eax   record, cache, length
 .hz_io_seal_write:
+    push r12
+    lea  r12, [rcx + rdx]
+    mov  rax, HZ_SLOG_MAX
+    cmp  r12, rax
+    ja   .mw_full
     mov  rax, rsi
     mov  rsi, rcx
     mov  rcx, rdx
     mov  rdx, rax
-    mov  edi, HZ_LBA
+    mov  edi, HZ_SLOG
     call .hz_disk_put
     call V_FLUSH
+    mov  rsi, r12
+    call .hz_io_signs_len
     mov  eax, 0
+    pop  r12
     ret
-
-; .hz_io_seal_read  rdi = H, rsi = buf, rdx = n -> rax = n
-.hz_io_seal_read:
-    push rdx
-    push rdx
-    mov  rcx, rdx
-    mov  rdx, rsi
-    mov  rsi, 0
-    mov  edi, HZ_LBA
-    call .hz_disk_get
-    pop  rax
-    pop  rax
+.mw_full:
+    mov  eax, -1
+    pop  r12
     ret
 
 ; ════════════════════════════════════════════════════════════════════════════
@@ -2812,9 +2959,9 @@ section .text
 .hz_m_ok     db 'ok',13,10,0
 .hz_m_none   db '(none)',13,10,0
 .hz_m_fail   db 'sql: failed',13,10,0
-.hz_m_refused db 'sql: the store does not match its seal (wrong secret or altered sectors): nothing loaded, writes refused',13,10,0
-.hz_m_sealed db 'store: one seal, matching. generation ',0
-.hz_m_unsealed db 'store: open without a seal',13,10,0
+.hz_m_refused db 'sql: the store does not match its signs (wrong secret or altered sectors): nothing loaded, writes refused',13,10,0
+.hz_m_sealed db 'store: every statement signed and matching. statements ',0
+.hz_m_unsealed db 'store: open without signs',13,10,0
 .hz_m_rows   db '  live rows ',0
 .hz_m_strand db '  strand bytes',0
 .hz_m_nosecret db 'sql: open needs a secret',13,10,0
@@ -3013,7 +3160,7 @@ section .text
 .sh_st2:
     lea  rsi, [.hz_m_sealed]
     call .hz_puts
-    mov  rax, [rbx + H_GEN]
+    mov  rax, [rbx + H_STMT]
     call .hz_putdec
     call .hz_crlf
     lea  rsi, [.hz_m_rows]
@@ -3426,16 +3573,45 @@ hz_end:
 .sw2_r:
     ret
 
-; .hz_io_seal_read  rdi = H, rsi = buf, rdx = n -> rax bytes read
-.hz_io_seal_read:
-    mov  rdi, [rdi + H_SEALFD]
-    mov  eax, SYS_pread
-    mov  r10, 0
+; .hz_io_signs_load  rdi = H, rsi = &size -> rax buffer (0 if empty)   signs.hdgl, mapped
+.hz_io_signs_load:
+    push rbx
+    push r13
+    mov  rbx, rdi
+    mov  r13, rsi
+    sub  rsp, 152                       ; struct stat
+    mov  eax, SYS_fstat
+    mov  rdi, [rbx + H_SEALFD]
+    mov  rsi, rsp
     syscall
-    test rax, rax
-    jns  .sr_r
+    mov  rsi, [rsp + 48]                ; st_size
+    add  rsp, 152
+    mov  rax, 0
+    mov  qword [r13], 0
+    test rsi, rsi
+    jle  .sl_ret
+    mov  [r13], rsi
+    mov  eax, SYS_mmap
+    mov  rdi, 0
+    mov  edx, 1
+    mov  r10d, 2
+    mov  r8, [rbx + H_SEALFD]
+    mov  r9, 0
+    syscall
+    cmp  rax, -4096
+    jb   .sl_ret
+    mov  qword [r13], 0
     mov  eax, 0
-.sr_r:
+.sl_ret:
+    pop  r13
+    pop  rbx
+    ret
+
+; .hz_io_signs_cut  rdi = H, rsi = length      a torn record cut off
+.hz_io_signs_cut:
+    mov  rdi, [rdi + H_SEALFD]
+    mov  eax, SYS_ftruncate
+    syscall
     ret
 
 ; ── exported entry points (System V) ───────────────────────────────────────

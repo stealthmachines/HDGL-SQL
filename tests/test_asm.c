@@ -1,6 +1,6 @@
 /* test_asm.c - the hand-written x86-64 store (asm/hdgl_store.asm) against the
  * C store: the same operations must leave byte-identical strand files and an
- * identical seal.hdgl, and each must open the other's database. */
+ * identical signs.hdgl, and each must open the other's database. */
 #define _GNU_SOURCE
 #include "zchg_store.h"
 #include <dirent.h>
@@ -139,7 +139,7 @@ int main(int argc, char **argv) {
         a = hz_open(DA, SEC, strlen(SEC), strands);
         CHECK(a && hz_state(a) == 1, "asm open new");
         run(&c, a, 3000, 400);
-        /* a statement big enough to be written early, unsealed, before its seal */
+        /* a statement big enough to be written early, unsigned, before its sign */
         zchg_store_batch_begin(&c); hz_begin(a);
         for (int i = 0; i < 4000; i++) op(&c, a, 100000);
         zchg_store_batch_end(&c); hz_end(a);
@@ -202,6 +202,83 @@ int main(int argc, char **argv) {
     CHECK(zchg_store_open_ex(&c, DA, SEC, strlen(SEC), last, 0, 0, 1) == 0 && zchg_store_seal_state(&c) == 1, "C opens after asm crash recovery");
     zchg_store_close(&c);
     (void)before;
+
+    /* the sign log removed: both refuse, nothing cut */
+    { char sp[512]; snprintf(sp, sizeof sp, "%s/signs.hdgl", DA);
+      size_t n; unsigned char *keep = slurp(sp, &n);
+      unlink(sp);
+      a = hz_open(DA, SEC, strlen(SEC), last);
+      CHECK(a && hz_state(a) == -1 && hz_live(a) == 0, "asm: missing sign log refused");
+      hz_close(a);
+      FILE *f = fopen(sp, "wb"); fwrite(keep, 1, n, f); fclose(f); free(keep);
+      a = hz_open(DA, SEC, strlen(SEC), last);
+      CHECK(a && hz_state(a) == 1 && hz_live(a) == live, "asm: sign log back, all loads");
+      hz_close(a); }
+
+    /* a crash in the first statement of a new store: cut off by both */
+    wipe(DA);
+    pid = fork();
+    if (pid == 0) {
+        void *x = hz_open(DA, SEC, strlen(SEC), 8); hz_begin(x);
+        char k[32], v[300]; memset(v, 'v', sizeof v); v[sizeof v - 1] = 0;
+        for (int i = 0; i < 30000; i++) { snprintf(k, sizeof k, "crash/%d", i); hz_put(x, k, "crash", NULL, v, strlen(v)); }
+        _exit(0);
+    }
+    waitpid(pid, &ws, 0);
+    a = hz_open(DA, SEC, strlen(SEC), 8);
+    CHECK(a && hz_state(a) == 1 && hz_live(a) == 0, "asm: crashed first statement cut off");
+    hz_put(a, "x/1", "x", NULL, "{}", 2);
+    hz_close(a);
+    CHECK(zchg_store_open_ex(&c, DA, SEC, strlen(SEC), 8, 0, 0, 1) == 0 && zchg_store_seal_state(&c) == 1, "C opens after asm cut a first statement");
+    zchg_store_close(&c);
+
+    /* every bit of a small store flipped, one at a time: C and asm give the
+     * same answer (refused, or whole trailing statements cut) and leave the
+     * same files */
+    {
+        wipe(DA); wipe(DC);
+        hz_clock_ms = fixed_ms;
+        a = hz_open(DA, SEC, strlen(SEC), 8);
+        for (int i = 0; i < 5; i++) {
+            hz_begin(a);
+            for (int j = 0; j < 3; j++) { char k[32], v[64]; snprintf(k, sizeof k, "f/%d", 3 * i + j); snprintf(v, sizeof v, "{\"i\":%d}", 3 * i + j); hz_put(a, k, "f", NULL, v, strlen(v)); }
+            hz_end(a);
+        }
+        hz_close(a);
+        static const char *nm[8] = {"point","line","triangle","tetrahedron","pentachoron","hexacross","heptacube","octacube"};
+        char fp[9][512]; unsigned char *orig[9]; size_t ol[9];
+        for (int s = 0; s < 9; s++) {
+            if (s < 8) snprintf(fp[s], sizeof fp[s], "%s/strand_%d_%s.hdgl", DA, s, nm[s]); else snprintf(fp[s], sizeof fp[s], "%s/signs.hdgl", DA);
+            orig[s] = slurp(fp[s], &ol[s]);
+        }
+        int agree = 1, refused = 0, rolled = 0, tried = 0;
+        for (int s = 0; s < 9; s++) for (size_t at = 0; at < ol[s]; at++) for (int bit = 0; bit < 8; bit++) {
+            char pc[9][512];
+            mkdir(DC, 0755);
+            for (int r = 0; r < 9; r++) {
+                unsigned char *g = malloc(ol[r] ? ol[r] : 1); memcpy(g, orig[r], ol[r]);
+                if (r == s) g[at] ^= (unsigned char)(1 << bit);
+                FILE *f = fopen(fp[r], "wb"); fwrite(g, 1, ol[r], f); fclose(f);
+                snprintf(pc[r], sizeof pc[r], "%s/%s", DC, strrchr(fp[r], '/') + 1);
+                f = fopen(pc[r], "wb"); fwrite(g, 1, ol[r], f); fclose(f);
+                free(g);
+            }
+            tried++;
+            a = hz_open(DA, SEC, strlen(SEC), 8);
+            int sa = hz_state(a); uint64_t la = hz_live(a); hz_close(a);
+            zchg_store_open_ex(&c, DC, SEC, strlen(SEC), 8, 0, 0, 1);
+            int sc = zchg_store_seal_state(&c); uint64_t lc = 0;
+            for (uint32_t i = 0; i < c.index_cap; i++) if (c.index[i] && !c.index[i]->deleted) lc++;
+            zchg_store_close(&c);
+            if (sa != sc || la != lc || !same_dirs(DC, DA)) { agree = 0; if (agree == 0 && tried < 50) fprintf(stderr, "  flip %d/%zu/%d: asm %d %llu, C %d %llu\n", s, at, bit, sa, (unsigned long long)la, sc, (unsigned long long)lc); }
+            if (sa == -1) refused++; else if (la < 15) rolled++;
+            if (sa == 1 && (s < 8 || la % 3 || la >= 15)) agree = 0;
+            wipe(DC);
+        }
+        for (int r = 0; r < 9; r++) free(orig[r]);
+        fprintf(stderr, "bit flips: %d tried, %d refused, %d cut whole statements, C and asm %s\n", tried, refused, rolled, agree ? "agree on every one" : "DISAGREE");
+        CHECK(agree, "asm and C agree on every flipped bit");
+    }
     wipe(DC); wipe(DA);
     printf("%d asm checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;

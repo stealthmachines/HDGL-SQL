@@ -996,7 +996,7 @@ struct hdgl_db {
     int changes;
     val *params; int nparams;     /* bindings of the prepared statement now running */
     unsigned gen;                 /* bumps on CREATE/DROP: cached plans rebuild */
-    int intx;                     /* inside BEGIN ... COMMIT (one batch, one seal) */
+    int intx;                     /* inside BEGIN ... COMMIT (one batch, one sign) */
     long long last_rowid;         /* the integer key of the last row inserted */
     int xcode;                    /* sqlite3 extended code of the last constraint error (0 none) */
     long long total_changes;
@@ -3265,7 +3265,7 @@ static int run_stmt(hdgl_db *db, stmt *s, arena *run, hdgl_callback cb, void *us
     case S_UPDATE: case S_DELETE: zchg_store_batch_begin(db->store); rc = exec_update_delete(db, s, err); zchg_store_batch_end(db->store); break;
     case S_CREATE: rc = exec_create(db, s, err); break;
     case S_DROP: zchg_store_batch_begin(db->store); rc = exec_drop(db, s, err); zchg_store_batch_end(db->store); break;
-    /* BEGIN ... COMMIT is one sealed unit: the seal is written once, at COMMIT,
+    /* BEGIN ... COMMIT is one signed unit: its sign is written once, at COMMIT,
      * so after a crash either every statement in it shows or none does */
     case S_BEGIN: if (!db->intx) { zchg_store_batch_begin(db->store); db->intx = 1; } break;
     case S_COMMIT:

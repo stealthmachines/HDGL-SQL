@@ -6,6 +6,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <unistd.h>
+
+/* the database path, gone: a file (SQLite) or a directory (HDGL-SQL) */
+static void drop(const char *path) {
+    DIR *d = opendir(path);
+    char w[4200];
+    if (!d) {
+        unlink(path);
+        snprintf(w, sizeof w, "%s-wal", path); unlink(w);
+        snprintf(w, sizeof w, "%s-shm", path); unlink(w);
+        snprintf(w, sizeof w, "%s-journal", path); unlink(w);
+        return;
+    }
+    struct dirent *e;
+    while ((e = readdir(d))) { if (e->d_name[0] == '.') continue; snprintf(w, sizeof w, "%s/%s", path, e->d_name); unlink(w); }
+    closedir(d); rmdir(path);
+}
 
 static int rows_cb(void *u, int n, char **v, char **names) {
     (void)u;
@@ -33,6 +51,7 @@ static void dump(sqlite3_stmt *st) {
 int main(int argc, char **argv) {
     const char *path = argc > 1 ? argv[1] : "/tmp/hdgl_capi.db";
     sqlite3 *db; char *em = NULL;
+    drop(path);
     printf("open: %d\n", sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL));
     printf("complete: %d %d %d\n", sqlite3_complete("SELECT 1;"), sqlite3_complete("SELECT 'a;"), sqlite3_complete("SELECT 1"));
     int rc = sqlite3_exec(db,
@@ -108,5 +127,6 @@ int main(int argc, char **argv) {
     sqlite3_open(path, &db);
     sqlite3_exec(db, "SELECT id, name FROM t ORDER BY id", rows_cb, NULL, NULL);
     printf("close: %d\n", sqlite3_close_v2(db));
+    drop(path);
     return 0;
 }

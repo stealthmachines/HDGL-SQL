@@ -6,7 +6,7 @@ It stores signed binary frames in append-only strand files, with deterministic k
 
 **v0.3 adds:** a SQL front end and a `sqlite3`-style shell on top of the strand store, and drops OpenSSL. Tables, rows, primary keys, joins, `WHERE` / `GROUP BY` / `ORDER BY`, `UPDATE`, `DELETE`, plus things the strand store gives for free: every past version of every row (`HISTORY`), lattice-parent joins, and per-row phi address / strand / authority columns. Pure C, no third-party code in the library.
 
-**One seal for the entire database (v0.3):** frames no longer carry a signature each. Every strand file is one stream fed into a keyed substrate register, and one seal (`seal.hdgl`) signs all of them together at the end of every statement. One altered byte anywhere, or a wrong secret, and nothing loads. See [One seal](#one-seal-for-the-entire-database).
+**One sign per statement (v0.3):** frames no longer carry a signature each. Every statement gets one 32-byte sign over exactly the bytes it wrote, chained to the sign of the statement before it, appended to `signs.hdgl`. It is built only from the substrate's own operators (nested keyed passes). One altered byte anywhere, a reordered or dropped statement, or a wrong secret, and nothing loads. See [One sign per statement](#one-sign-per-statement).
 
 **Hand-written asm (v0.3):** the store core and a SQL subset also exist as one hand-written x86-64 NASM file, built two ways: hosted on Linux (no libc), where it writes byte-for-byte the same files as the C build, and bare metal inside [hdgl_router64](https://github.com/stealthmachines/hdgl_router64), where the database lives in disk sectors and is reached from the router's serial shell. See [asm](#hand-written-asm-hosted-and-bare-metal).
 
@@ -136,29 +136,48 @@ The raw store is fast; what costs time in a SQL engine is the work around it. v0
 - **Per-table row lists:** a scan touches only its own table's records.
 - **Column snapshots (scans and joins):** a full scan reads its table from a per-table snapshot: every live row's decoded columns laid out column by column, text copied in (equal texts stored once), a hash of each text cell, and an integer-key map. Filters compare text by hash first and read the text only when the hashes match; a join probe on an integer primary key goes through the key map instead of the phi index. The store keeps a version counter and a change log per table (`zchg_store_type_version`, `zchg_store_type_changes`); when a table has changed, only the logged rows are reread into the snapshot (new rows appended, deleted rows marked), and the snapshot is rebuilt only when that log has been dropped (65,536 changes), a row moved to another table, or the room for new rows ran out. Single-key reads and writes never build a snapshot.
 - **Insert lane:** an `INSERT ... VALUES` whose values are all plain literals (integers, decimals, `'text'`, `NULL`, optional leading minus) is read straight off the SQL text into values, with no tokens or expression tree, then goes through the same insert code as every other `INSERT` (affinity, defaults, `NOT NULL`, duplicate checks). Anything else takes the full parser.
-- **Batched writes, one seal:** each `INSERT`/`UPDATE`/`DELETE` statement is written with one `write()` per strand (`zchg_store_batch_begin/end`), and the database's one seal is rewritten once at its end. Frames are not signed one by one; each strand's bytes are fed into its running chain as they are written (four words side by side, so the CPU overlaps them).
+- **Batched writes, one sign:** each `INSERT`/`UPDATE`/`DELETE` statement is written with one `write()` per strand (`zchg_store_batch_begin/end`), and its sign is appended once at its end. Frames are not signed one by one; each strand's bytes go into the statement's keyed lanes as they are written (four lanes side by side, so the CPU overlaps them).
 - **Smaller costs:** records come from slabs of 1024 (rows written together sit together), the store keeps the key and row text the SQL layer built instead of copying them (`zchg_store_put_phi_own`), and numbers are formatted and parsed without `printf`/`strtod` where the result is provably the same (checked against them on millions of random values).
 
 ### Not in v0.3
 
-Subqueries, `UNION`, views, triggers, secondary indexes, `UNIQUE`/`CHECK` constraints, composite primary keys, more than one `REFERENCES` column per table, `ROLLBACK` (frames are appended as they are written, so there is nothing to roll back to), concurrent writers. `BEGIN` ... `COMMIT` is one sealed unit: the seal is written once, at `COMMIT`, so after a crash either all of it shows or none of it does; closing the database with a `BEGIN` still open commits it. Statements using these fail with a plain error rather than being ignored.
+Subqueries, `UNION`, views, triggers, secondary indexes, `UNIQUE`/`CHECK` constraints, composite primary keys, more than one `REFERENCES` column per table, concurrent writers. Statements using these fail with a plain error rather than being ignored.
 
-## One seal for the entire database
+`BEGIN` ... `COMMIT` is one signed unit: its sign is written once, at `COMMIT`, so after a crash either all of it shows or none of it does. `ROLLBACK` (C front end) writes the old version of every row the transaction touched back, so the transaction and its undoing are both in the history and the result is signed as one statement; the asm subset refuses `ROLLBACK`. Closing the shell with a `BEGIN` still open commits it; the `sqlite3` API rolls it back, as SQLite does.
 
-v0.3 signs the whole database with one seal instead of signing every frame.
+## One sign per statement
 
-- **The chain.** Each strand file is one stream. Its bytes are fed, in 4-byte words, into a keyed substrate register: the ring register `(a, b)` takes a `SCALE_PHI` step per word and is folded into the Lucas tower `s → s² − 2 mod 2⁶¹ − 1` (`include/hdgl_substrate.h`, `include/hdgl_phimix.h`, from ZCHG-hole). Each strand's chain starts from the secret and the strand number.
-- **The seal.** At the end of every statement the store takes each strand's chain digest and length, and the generation number, into one more keyed register and reads 20 bytes off it. That is the seal. `seal.hdgl` holds two slots and the store writes them in turn (by generation parity), so a crash in the middle of writing one leaves the other whole. Each slot also carries a short unkeyed check of its own bytes, which tells a torn slot from an altered one.
-- **On open.** The newest whole slot is used. If every strand's bytes up to the sealed lengths give that seal, the database loads; bytes past the sealed lengths are an unfinished statement and are cut off. If they do not give it (a wrong secret, or one altered byte anywhere), **nothing loads and writes are refused**: the database is not rolled back to an older seal. A torn newest slot (crash while writing it) falls back to the older slot.
-- **What it costs.** Frames have a 26-byte header (version 4) instead of 62 bytes with a 20-byte signature. There is no per-frame verify on open, only one pass over each strand.
-- **Statements are all or nothing.** One seal per statement (or per `BEGIN` ... `COMMIT`), and every row a statement writes carries the same timestamp.
-- **Older stores.** A v0.3 store written before the one seal (frames signed one by one, 62-byte headers) is checked frame by frame once, on the first open with its secret, and then sealed. Without a secret there is no seal and no check (the shell says so).
+Every statement is signed on its own, over exactly the bytes it wrote, and the signs are chained. It replaces the earlier one seal for the whole database.
 
-Plainly: the seal is a digital checksum keyed by a shared secret, built from the substrate's own operators. It is not a cryptographic hash, and anyone with the secret can write a matching seal.
+- **Lanes.** The substrate register (`include/hdgl_substrate.h`, from ZCHG-hole): the ring `(a, b)` takes a `SCALE_PHI` step per 4-byte word and is folded into the Lucas tower `s → s² − 2 mod 2⁶¹ − 1`. A sign uses four registers side by side, each started from the secret and its own (role, lane) number, so the four never hold the same state. Before any lane is read it takes the zero-padded tail, the length and four blank words, so no output is simply the tower's next step after the last input; each lane gives 8 bytes.
+- **Three nested keyed passes.**
+  - *strand pass:* for each strand the statement wrote, four lanes keyed (secret, strand, where its bytes start) take those bytes as they are written. 32 bytes out, never stored.
+  - *inner pass:* four lanes keyed apart take the previous statement's sign, the statement number, and each strand's (number, start, length, 32 bytes). 32 bytes out, never stored.
+  - *outer pass:* four lanes keyed apart again take the inner 32 bytes and the statement number. Their 32 bytes are the sign.
+  Each role's keyed lane states are made once per store.
+- **`signs.hdgl`.** A 16-byte header (`HDGLSIGN`, version, strand count), then one record per statement: number, how many strands, each strand's (number, start, length), the 32-byte sign, and an 8-byte unkeyed check of the record's own bytes. The file is only appended to.
+- **On open.** Every record is checked in order: numbers must run 1, 2, 3…; each strand's bytes must start exactly where the last signed statement left that strand; the sign must match (compared in constant time). Then each strand is cut to its signed length: bytes past it are an unfinished statement. If anything does not match (a wrong secret, one altered byte in a strand or in the log, records reordered, dropped or repeated, the log deleted), **nothing loads and writes are refused**; nothing is cut.
+- **Crashes.** A crash before a statement's record is written loses that statement. A record torn by a crash (only the last one, told apart by its unkeyed check) is cut off with its statement. A crash in the very first statement of a new store leaves new frames and an empty log: they are cut off.
+- **Older stores.** A store from the one-seal build (`seal.hdgl`) is checked against its seal once, then signed as statement 1 and `seal.hdgl` is removed. A store from before that (a signature on every frame) is checked frame by frame once, then signed. Without a secret there are no signs and no check (the shell says so).
+
+### Speed and statistics
+
+`make bench-sign` measures the store's own sign code (`zchg_sign_with`). One core (`taskset -c 2`), Xeon @ 2.1 GHz VM, secret taken in once per store: one statement of 64 B, 1.0–1.3 M signs/s; 256 B, 0.7–0.9 M/s; 4 KiB and 1 MiB, 360–500 MB/s.
+
+Statistics: one input bit flipped changes 0.4999 of the 256 output bits on average; one key bit flipped, 0.4996; the worst of the 256 output bits over 100,000 messages is 0.0046 from one half, at the noise level of the sample.
+
+In the store, signing costs about 40 % of the statements per second when each statement is 10 small inserts and no `fsync` (the old one seal cost about 32 % on the same run); most of the rest is the extra `pwrite` of the record. Against SQLite the SQL numbers below are with signs on.
+
+**Plainly, on security.**
+
+- The sign is a keyed checksum from the substrate's operators. It has had no outside cryptanalysis; the tests here (every single-bit flip of a store refused, reorder/drop/duplicate refused, wrong secret refused, bit statistics as above) show it behaves, they do not prove it is strong.
+- Its strength is bounded by the lanes: each lane's hidden state is a 61-bit tower value plus the ring, and the sign is four such lanes keyed apart. A single pass of one register can be wound back from its output (taking square roots mod 2⁶¹ − 1 undoes the tower step), which is why the sign never shows a pass's output directly: the strand and inner results only ever go into further keyed passes, and every lane takes blank words before it is read.
+- Cutting whole statements off the end of the log and the strands (a rollback to an earlier state) is not detected; any chained signature kept inside the store has the same limit. Only something kept outside the store (the last statement number or sign) catches that.
+- Anyone with the secret can write valid signs.
 
 ### Moving a v0.2 store to v0.3
 
-v0.2 stores were signed with HMAC-SHA256, which v0.3 no longer contains, so v0.3 cannot check those signatures and refuses the store (nothing loads). `hdgl_resign` copies a v0.2 store and signs every frame again with the phi-mix; the first open with that secret checks those frames once and writes the seal:
+v0.2 stores were signed with a third-party hash that v0.3 no longer contains, so v0.3 cannot check those signatures and refuses the store (nothing loads). `hdgl_resign` copies a v0.2 store and signs every frame again with the phi-mix; the first open with that secret checks those frames once and signs them:
 
 ```bash
 make resign
@@ -177,7 +196,11 @@ make shared        # libhdglsql.so
 make shell         # ./hdglsql
 make test          # store smoke test
 make test-sql      # SQL layer tests (96 checks)
-make test-seal     # one seal: tamper, wrong secret, crash tail, torn slot, older stores (34 checks)
+make sqlite3       # sqlite3/libsqlite3.so.0 + libhdgl_sqlite3.a: the sqlite3 C API on HDGL-SQL
+make test-sqlite3-py # Python's sqlite3 module on SQLite and on HDGL-SQL: same output
+make test-sqlite3-c  # a sqlite3 C API program on SQLite and on HDGL-SQL: same output
+make test-seal     # signs: every bit flipped, reorder/drop/duplicate, wrong secret, crashes, older stores (43 checks)
+make bench-sign    # one sign per statement: speed, bit statistics, cost in the store
 make asm           # obj/hdgl_store_asm.o, the hand-written store + SQL subset (needs nasm)
 make test-asm      # asm store vs C store: byte-identical files, cross-open, tamper, crash
 make test-asm-sql  # asm SQL subset vs the C front end: same answers, same rows, same bytes
@@ -195,33 +218,35 @@ make clean
 
 ## Performance (v0.3 SQL vs SQLite SQL)
 
-`make bench-sql`: the same SQL through HDGL-SQL and the SQLite C API, both as SQL text per call (`hdgl_exec` / `sqlite3_exec`) and as prepared statements on both sides (`hdgl_prepare` / `sqlite3_prepare_v2`). 100 k users + 300 k posts. SQLite 3.45.1 in WAL mode, `synchronous=NORMAL`, 64 MB cache; HDGL-SQL writes each statement's frames and the seal before returning. **Pinned to one core** (`taskset -c 0 ./bench_sql`), median of 5 runs on a shared 4-vCPU Xeon @ 2.3 GHz VM (single runs move ±20 % there). Scan and join are prepared on both sides.
+`make bench-sql`: the same SQL through HDGL-SQL and the SQLite C API, both as SQL text per call (`hdgl_exec` / `sqlite3_exec`) and as prepared statements on both sides (`hdgl_prepare` / `sqlite3_prepare_v2`). 100 k users + 300 k posts. SQLite 3.45.1 in WAL mode, `synchronous=NORMAL`, 64 MB cache; HDGL-SQL writes each statement's frames and its sign before returning. **Pinned to one core** (`taskset -c 0 ./bench_sql`), on a shared 4-vCPU Xeon VM (single runs move ±20 % there). Scan and join are prepared on both sides.
 
-| Workload | SQLite 3.45.1 | HDGL-SQL v0.3 | |
+| Workload | SQLite 3.45.1 | HDGL-SQL v0.3 (signs on) | |
 |----------|---------------|---------------|--|
-| `INSERT`, 100 rows per statement (SQL text) | 928 k rows/s | 1.18 M rows/s | **HDGL 1.3×** |
-| `SELECT name, age FROM users WHERE id = ?`, prepared | 839 k q/s | 2.38 M q/s | **HDGL 2.8×** |
-| same, SQL text each call | 375 k q/s | 676 k q/s | **HDGL 1.8×** |
-| `UPDATE users SET age = age + 1 WHERE id = ?`, prepared | 110 k q/s | 287 k q/s | **HDGL 2.6×** |
-| `COUNT/AVG ... WHERE age > ? AND city = ?` over 100 k rows | 4.4 ms | 1.2 ms | **HDGL 3.7×** |
-| 300 k-row join on primary key + `GROUP BY` | 174 ms | 54 ms | **HDGL 3.3×** |
-| one `UPDATE` by key, then the scan above, repeated | 4.4 ms per pair | 1.3 ms per pair | **HDGL 3.5×** |
+| `INSERT`, 100 rows per statement (SQL text) | 685 k rows/s | 829 k rows/s | **HDGL 1.2×** |
+| `SELECT name, age FROM users WHERE id = ?`, prepared | 638 k q/s | 1.37 M q/s | **HDGL 2.2×** |
+| same, SQL text each call | 299 k q/s | 492 k q/s | **HDGL 1.6×** |
+| `UPDATE users SET age = age + 1 WHERE id = ?`, prepared | 68 k q/s | 206 k q/s | **HDGL 3.0×** |
+| `COUNT/AVG ... WHERE age > ? AND city = ?` over 100 k rows | 5.4 ms | 1.3 ms | **HDGL 4.2×** |
+| 300 k-row join on primary key + `GROUP BY` | 203 ms | 53 ms | **HDGL 3.9×** |
+| one `UPDATE` by key, then the scan above, repeated | 5.2 ms per pair | 1.5 ms per pair | **HDGL 3.4×** |
 
-Plainly: key reads and writes are one hash probe plus an appended frame, and one seal per statement. Scans and joins read column snapshots kept current from the store's change log. Inserts skip the parser for plain literals. What this does not show: the first scan of a table after opening (or after a very large batch of changes) builds its snapshot, which costs about one ordinary row-by-row scan; and snapshots take memory (about 32 bytes per column per row, plus the text).
+(Median of 4 runs, `taskset -c 2`, Xeon @ 2.1 GHz VM, after the change to one sign per statement. The same VM was slower overall than for the earlier numbers: SQLite's own inserts dropped from 928 k to 685 k rows/s between the two.)
+
+Plainly: key reads and writes are one hash probe plus an appended frame, and one sign per statement. Scans and joins read column snapshots kept current from the store's change log. Inserts skip the parser for plain literals. What this does not show: the first scan of a table after opening (or after a very large batch of changes) builds its snapshot, which costs about one ordinary row-by-row scan; and snapshots take memory (about 32 bytes per column per row, plus the text).
 
 ## Hand-written asm (hosted and bare metal)
 
-`asm/hdgl_store.asm` (store core, one seal) and `asm/hdgl_sql.asm` (SQL subset, `%include`d by it) are hand-written x86-64 NASM. One source, two builds:
+`asm/hdgl_store.asm` (store core, one sign per statement) and `asm/hdgl_sql.asm` (SQL subset, `%include`d by it) are hand-written x86-64 NASM. One source, two builds:
 
 - **Hosted** (`make asm`, `nasm -f elf64`): Linux syscalls only, no libc. Exports `hz_open`, `hz_put`, `hz_get`, `hz_del`, `hz_begin`/`hz_end`, `hz_each`, `hz_close`, `hz_sql(h, text)` (rows to stdout, `a|b|c` per line) and the prepared-statement calls below.
 - **Metal** (`nasm -f bin -D HZ_METAL`): a module for [hdgl_router64](https://github.com/stealthmachines/hdgl_router64) v0.4. `asm/metal/hdgl_router64-v0.4-sql.patch` adds the router side: an ATA PIO `.disk_write` (Seam 1) and `.disk_flush`, a 256-byte shell line, and a `sql` command that reads the module from disk sectors 2048+ into 0xF00000 on first use and jumps to it. The build step puts `hdgl_store.bin` at sector 2048 and makes the image 40 MiB.
 
 What the two builds do, checked rather than assumed:
 
-- **Same bytes as C.** `make test-asm` runs random puts, deletes and statements through both stores with one clock and compares every file byte for byte (77,881 checks over 9 seeds, 8 and 16 strands), then opens each database with the other build, flips a byte, uses a wrong secret and cuts a strand mid-statement. `make test-asm-sql` runs random SQL scripts (four tables, `INSERT OR REPLACE/IGNORE`, column lists, defaults, `NOT NULL`, `REFERENCES`, `UPDATE`, `DELETE`, `DROP`/`CREATE`, `BEGIN`/`COMMIT`) through `hdgl_exec` and `hz_sql`: each statement must succeed or fail in both, `SELECT`s must return the same rows, and the files must be identical after every statement (200 seeds × 800 statements: 266,970 checks, 0 failed).
-- **On the router (QEMU).** `sql open <secret>`, then plain SQL after `sql`: `sql CREATE TABLE ...`, `sql INSERT ...`, `sql SELECT * FROM users`. The database survives a reboot; a wrong secret or one flipped bit in a strand sector loads nothing and refuses reads and writes. `./hdgl_metal_extract bin/hdgl_router64.img ./from_metal` copies the store off the image, and `./hdglsql -key <secret> ./from_metal` opens it with the seal matching and the same rows.
+- **Same bytes as C.** `make test-asm` runs random puts, deletes and statements through both stores with one clock and compares every file byte for byte, `signs.hdgl` included (77,886 checks over 9 seeds, 8 and 16 strands), then opens each database with the other build, flips a byte, uses a wrong secret, cuts a strand mid-statement, removes the sign log, crashes the first statement of a new store, and flips every bit of a small store one at a time (8,168 flips): C and asm give the same answer on every one and leave the same files. `make test-asm-sql` runs random SQL scripts (four tables, `INSERT OR REPLACE/IGNORE`, column lists, defaults, `NOT NULL`, `REFERENCES`, `UPDATE`, `DELETE`, `DROP`/`CREATE`, `BEGIN`/`COMMIT`) through `hdgl_exec` and `hz_sql`: each statement must succeed or fail in both, `SELECT`s must return the same rows, and the files must be identical after every statement (200 seeds × 800 statements: 266,970 checks, 0 failed).
+- **On the router (QEMU).** `sql open <secret>`, then plain SQL after `sql`: `sql CREATE TABLE ...`, `sql INSERT ...`, `sql SELECT * FROM users`. The database survives a reboot; a wrong secret or one flipped bit in a strand sector loads nothing and refuses reads and writes. `./hdgl_metal_extract bin/hdgl_router64.img ./from_metal` copies the store off the image, and `./hdglsql -key <secret> ./from_metal` opens it with every sign matching and the same rows. On the disk the sign log lives after the 8 strands (LBA 69,640, 4 MiB) and its length in the sector at LBA 4,096, written after each record; the image stays 40 MiB. A store from the one-seal build is refused by the metal build (open it once with the C build).
 - **Column caching (native, in asm).** Each table the asm SQL touches gets a column snapshot: every live row's key (as a number when it is one) and each column's JSON value with a 32-bit hash, laid out column by column. The store keeps a change log (the last 65,536 records written or deleted, from the first snapshot on); a snapshot catches up by rereading only the logged rows, and is rebuilt only when the log has wrapped past it, more than half its rows are dead, or a record changed tables. A `WHERE col = value` scan compares hashes in one tight loop and reads the bytes only on a hash match; `SELECT` output reads the cells; the next rowid is the snapshot's largest number key. Each table's parsed `CREATE TABLE` is cached too, checked against its schema record on every statement. Single-key reads and writes never touch a snapshot.
-- **Speed.** Raw store (`make bench-asm`): asm and C are level (puts ~2 M/s, gets 6–7 M/s, open + seal check ~200 ms on 2 M records, both). SQL, one core (`taskset -c 0`), 20 k rows, statements as text through `hz_sql` and `hdgl_exec`, median of 5:
+- **Speed.** Raw store (`make bench-asm`): asm and C are level (puts ~1.2–1.3 M/s, each its own signed statement; gets 4–5.5 M/s; open + checking every sign ~270–390 ms on 2 M records, both). SQL, one core (`taskset -c 0`), 20 k rows, statements as text through `hz_sql` and `hdgl_exec`, median of 5:
 
   | Workload | C front end | asm | |
   |----------|-------------|-----|--|
@@ -249,13 +274,34 @@ The asm SQL subset, plainly:
 - `INSERT [OR REPLACE | OR IGNORE] INTO t [(cols)] VALUES (...), ...` (up to 512 rows a statement), rowids as in C
 - `SELECT * | COUNT(*) | col, ... FROM t [WHERE col = value]`, rows in key order
 - `UPDATE t SET col = value, ... [WHERE col = value]` (not the primary key), `DELETE FROM t [WHERE col = value]`
-- `BEGIN` / `COMMIT` (one seal), `;`-separated statements, integers, `'text'`, `NULL`
+- `BEGIN` / `COMMIT` (one sign), `;`-separated statements, integers, `'text'`, `NULL`
 - Not in asm: real numbers, expressions, `ORDER BY`/`GROUP BY`/joins, other operators, `HISTORY`, tables read without `CREATE TABLE`. Those stay in the C build, which reads every database the asm build writes. Table names are matched as written (the C build ignores case).
 - The metal build keeps 8 strands of 4 MiB each and has no free(): memory comes from one arena until `sql close`.
 
-## SQLite Compatibility
+## SQLite Compatibility (the sqlite3 C API)
 
-HDGL-SQL speaks a SQL dialect close to SQLite's (above), but it is **not** a drop-in SQLite: it does not implement the SQLite C API (`hdgl_exec` has the same shape as `sqlite3_exec`, that is all), does not read or write SQLite files, and covers a subset of the language. Underneath, records are still addressed by phi-tau geometric hash, stored in append-only strand logs, and reachable by key, type, or lattice ancestry through the raw API.
+`make sqlite3` builds `sqlite3/libsqlite3.so.0`: the sqlite3 C API (the same function names, constants and `sqlite3.h`, our own header) running on HDGL-SQL, plus `libhdgl_sqlite3.a` for static linking. A program or language binding that loads the system `libsqlite3.so.0` runs on HDGL-SQL when pointed at it:
+
+```bash
+make sqlite3
+LD_LIBRARY_PATH=$PWD/sqlite3 python3 my_app.py          # Python's own sqlite3 module
+cc my_app.c -Isqlite3 sqlite3/libhdgl_sqlite3.a -lm -pthread   # a C program, statically
+```
+
+Checked, not assumed:
+
+- `make test-sqlite3-py`: Python's built-in `sqlite3` module (3.11, 3.12, 3.13 tried) runs one script on real SQLite and on HDGL-SQL, and the 41 lines of output are identical: `lastrowid`, `rowcount`, named and `?` parameters, `executemany`, `description`, types and `NULL`, joins, `GROUP BY`, `ROLLBACK`, the `with` block, `IntegrityError` on a duplicate key, `executescript` with comments, `Row` factory, Unicode, reopen, `:memory:`.
+- `make test-sqlite3-c`: one C program built against SQLite and against HDGL-SQL prints what every call returns (open, exec with callback, prepare with tail, named parameters, bind/step/column/reset/finalize, changes, last rowid, errors and extended error codes, busy close, reopen): 43 lines, identical.
+
+Differences, plainly:
+
+- The filename is a **directory** (the strand files and `signs.hdgl`); `:memory:` is a temporary directory removed at close. The secret comes from the URI (`file:db?key=...`), else `$HDGL_KEY`, else a fixed default (then anyone can write valid signs: set a key).
+- It does not read or write SQLite files (`hdgl_from_sqlite` / `hdgl_to_sqlite` convert).
+- The SQL is HDGL-SQL's dialect (above), not all of SQLite's. A `SELECT` from a table never created returns no rows instead of an error. BLOBs (`SQLITE_MISMATCH`: rows are JSON text), user functions and collations, the backup API (copy the directory instead), extensions and authorizer callbacks return an error with a plain message instead of working. Uncommitted work is rolled back at close.
+- It reports itself as SQLite 3.46.1 (`sqlite3_libversion`), because bindings check the version.
+- Bindings that compile SQLite into themselves (for example `better-sqlite3` and `rusqlite` with its `bundled` feature) and pure rewrites (`modernc.org/sqlite`, Limbo/Turso, `sql.js` and SQLite WASM) do not load `libsqlite3`, so they keep using SQLite; they need to be built against the system library to use this. Only Python's module and C have been tried here.
+
+Underneath, records are still addressed by phi-tau geometric hash, stored in append-only strand logs, and reachable by key, type, or lattice ancestry through the raw API.
 
 ## What This Repository Is
 
@@ -274,7 +320,7 @@ Source files:
 - `src/zchg_store.c` — strand files, append-only write path, boot-scan, in-memory lattice index, per-table row lists
 - `tools/hdglsql.c` — the shell; `tools/hdgl_resign.c` — v0.2 → v0.3 re-sign; `tools/hdgl_metal_extract.c` — store off a router disk image
 - `asm/hdgl_store.asm`, `asm/hdgl_sql.asm` — the hand-written x86-64 store and SQL subset (hosted and metal); `asm/metal/` — the hdgl_router64 patch
-- `tests/test_sql.c` — SQL layer tests; `tests/test_seal.c` — one seal; `tests/test_asm.c`, `tests/test_asm_sql.c` — asm against C
+- `tests/test_sql.c` — SQL layer tests; `tests/test_seal.c` — signs; `tests/test_asm.c`, `tests/test_asm_sql.c` — asm against C
 
 This repository intentionally does not include the daemon, HTTP front door, or application runtime.
 
@@ -305,7 +351,7 @@ strand_8.hdgl          (v0.2, if strand_count > 8)
 strand_9.hdgl
 ...
 strand_N.hdgl
-seal.hdgl              (v0.3: the one seal, two slots)
+signs.hdgl             (v0.3: one 32-byte sign per statement, append only)
 ```
 
 Every frame is serialized as:

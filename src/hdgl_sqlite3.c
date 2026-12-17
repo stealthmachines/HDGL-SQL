@@ -344,7 +344,7 @@ int sqlite3_open_v2(const char *filename, sqlite3 **out, int flags, const char *
     db->ro = (flags & SQLITE_OPEN_READONLY) != 0;
     if (zchg_store_seal_state(hdgl_store(db->h)) != 1) {
         hdgl_close(db->h); db->h = NULL;
-        return set_err(db, SQLITE_NOTADB, "file is not a database (its seal does not match this key)");
+        return set_err(db, SQLITE_NOTADB, "file is not a database (its signs do not match this key)");
     }
     return ok(db);
 }

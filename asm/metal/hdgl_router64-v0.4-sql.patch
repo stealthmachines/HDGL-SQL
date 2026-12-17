@@ -1,6 +1,41 @@
+diff --git a/build.sh b/build.sh
+index a9792d7..d94dc45 100644
+--- a/build.sh
++++ b/build.sh
+@@ -17,6 +17,9 @@ nasm -f bin src/hdgl_stage2_cd.asm -o bin/hdgl_stage2_cd.bin
+ echo "[4] Runtime (32KB, 64-bit long mode, full phi-lattice + NIC/UART)..."
+ nasm -f bin src/hdgl_router64.asm -o bin/hdgl_router64.bin
+ 
++echo "[4b] HDGL-SQL store module (one sign per statement)..."
++nasm -f bin -D HZ_METAL -Isrc/ src/hdgl_store.asm -o bin/hdgl_store.bin
++
+ echo "[5] UEFI stub (prefers legacy)..."
+ nasm -f bin src/hdgl_uefi_stub.asm -o uefi/BOOTX64.EFI
+ 
+@@ -36,12 +39,18 @@ dd if=$SRC                        bs=512 count=$SRCSEC seek=66 conv=notrunc of=b
+ # Pad to 1MB (BIOSes that check disk size need >=1MB)
+ SIZE=$(wc -c < bin/hdgl_router64.img)
+ [ $SIZE -lt 1048576 ] && dd if=/dev/zero bs=1 count=$((1048576-SIZE)) >> bin/hdgl_router64.img 2>/dev/null
++# HDGL-SQL: store module at sector 2048 (1 MiB), the store itself from sector 4096:
++# sign-log length (1 sector) + 8 strands of 4 MiB + the sign log (4 MiB, LBA 69640).
++# The image grows to 40 MiB (sparse).
++dd if=bin/hdgl_store.bin bs=512 seek=2048 conv=notrunc of=bin/hdgl_router64.img 2>/dev/null
++truncate -s 40M bin/hdgl_router64.img
+ 
+ echo ""
+ echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+ echo "  Artifacts:"
+ echo "    bin/hdgl_router64.img   disk / USB / CF / mSATA / SSD"
+ echo "    uefi/BOOTX64.EFI        UEFI (prefers legacy BIOS)"
++echo "    store: sql open <secret>  (module LBA 2048, store LBA 4096, 40 MiB image)"
+ echo ""
+ echo "  Flash:  dd if=bin/hdgl_router64.img of=/dev/sdX bs=512 oflag=sync"
+ echo "  QEMU:   qemu-system-x86_64 -drive file=bin/hdgl_router64.img,format=raw,if=ide \\"
+diff --git a/src/hdgl_router64.asm b/src/hdgl_router64.asm
+index 06da9af..169f9f3 100644
 --- a/src/hdgl_router64.asm
 +++ b/src/hdgl_router64.asm
-@@ -698,7 +698,7 @@
+@@ -698,7 +698,7 @@ runtime_entry:
      je   .sh_got
      cmp  al, 8
      je   .sh_bs
@@ -9,7 +44,7 @@
      jge  .sh_read
      call .com1_send
      mov  byte [rdi], al
-@@ -823,6 +823,9 @@
+@@ -823,6 +823,9 @@ runtime_entry:
      call .sh_cmd_unseal
      cmp  eax, 1
      je   .sh_loop
@@ -19,11 +54,11 @@
      mov  rsi, .sh_unknown
      call .com1_str
      jmp  .sh_loop
-@@ -1455,6 +1458,60 @@
+@@ -1455,6 +1458,60 @@ runtime_entry:
      mov  eax, 0
      ret
  
-+; sql ... — the HDGL-SQL store (one seal for the whole database).
++; sql ... — the HDGL-SQL store (one sign per statement).
 +; Its code is a module on the disk (sectors 2048+, hdgl_store.bin), read in
 +; on the first "sql" to 0xF00000; it reaches the runtime through a vector.
 +.sh_cmd_sql:
@@ -80,7 +115,7 @@
  .sh_cmd_help:
      mov  rdi, .sh_cmd_help_s
      call .sh_strcmp_word
-@@ -2155,6 +2212,80 @@
+@@ -2155,6 +2212,80 @@ runtime_entry:
      pop   rax
      ret
  
@@ -161,7 +196,7 @@
  .ata_detect:
      push rax
      push rdx
-@@ -3689,7 +3820,7 @@
+@@ -3689,7 +3820,7 @@ runtime_entry:
      'b4096 N    Base4096 encode node',13,10,\
      'xform N    transform field',13,10,\
      'sectors    disk layout',13,10,\
@@ -170,7 +205,7 @@
  
  ; Command keyword strings
  ; Router extension strings
-@@ -3768,7 +3899,7 @@
+@@ -3768,7 +3899,7 @@ align 8
  .sh_cmd_b4096_s   db 'b4096',0
  .sh_cmd_xform_s   db 'xform',0
  
@@ -179,33 +214,3 @@
  .sh_dec_buf       times 24  db 0
  
  ; Phi-seed table (from conscious ll_analog.c, verified)
---- a/build.sh
-+++ b/build.sh
-@@ -17,6 +17,9 @@
- echo "[4] Runtime (32KB, 64-bit long mode, full phi-lattice + NIC/UART)..."
- nasm -f bin src/hdgl_router64.asm -o bin/hdgl_router64.bin
- 
-+echo "[4b] HDGL-SQL store module (one seal for the whole database)..."
-+nasm -f bin -D HZ_METAL -Isrc/ src/hdgl_store.asm -o bin/hdgl_store.bin
-+
- echo "[5] UEFI stub (prefers legacy)..."
- nasm -f bin src/hdgl_uefi_stub.asm -o uefi/BOOTX64.EFI
- 
-@@ -36,12 +39,17 @@
- # Pad to 1MB (BIOSes that check disk size need >=1MB)
- SIZE=$(wc -c < bin/hdgl_router64.img)
- [ $SIZE -lt 1048576 ] && dd if=/dev/zero bs=1 count=$((1048576-SIZE)) >> bin/hdgl_router64.img 2>/dev/null
-+# HDGL-SQL: store module at sector 2048 (1 MiB), the store itself from sector 4096:
-+# seal (2 sectors) + 8 strands of 4 MiB. The image grows to 40 MiB (sparse).
-+dd if=bin/hdgl_store.bin bs=512 seek=2048 conv=notrunc of=bin/hdgl_router64.img 2>/dev/null
-+truncate -s 40M bin/hdgl_router64.img
- 
- echo ""
- echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
- echo "  Artifacts:"
- echo "    bin/hdgl_router64.img   disk / USB / CF / mSATA / SSD"
- echo "    uefi/BOOTX64.EFI        UEFI (prefers legacy BIOS)"
-+echo "    store: sql open <secret>  (module LBA 2048, store LBA 4096, 40 MiB image)"
- echo ""
- echo "  Flash:  dd if=bin/hdgl_router64.img of=/dev/sdX bs=512 oflag=sync"
- echo "  QEMU:   qemu-system-x86_64 -drive file=bin/hdgl_router64.img,format=raw,if=ide \\"

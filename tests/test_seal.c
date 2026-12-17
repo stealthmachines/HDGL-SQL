@@ -1,4 +1,4 @@
-/* test_seal.c - the one seal of the whole database (v0.3) */
+/* test_seal.c - one sign per statement (v0.3) */
 #define _POSIX_C_SOURCE 200809L
 #include "zchg_core.h"
 #include "zchg_store.h"
@@ -47,6 +47,15 @@ static int biggest_strand(void) {
     for (int s = 0; s < 8; s++) { strand_path(p, sizeof p, s); if (fsize(p) > bs) { bs = fsize(p); best = s; } }
     return best;
 }
+static unsigned char *slurp(const char *p, size_t *n) {
+    FILE *fp = fopen(p, "rb"); if (!fp) { *n = 0; return NULL; }
+    fseek(fp, 0, SEEK_END); long l = ftell(fp); fseek(fp, 0, SEEK_SET);
+    unsigned char *b = malloc(l ? (size_t)l : 1); *n = fread(b, 1, (size_t)l, fp); fclose(fp); return b;
+}
+static void spit(const char *p, const unsigned char *b, size_t n) {
+    FILE *fp = fopen(p, "wb"); if (n && fwrite(b, 1, n, fp) != n) perror("fwrite"); fclose(fp);
+}
+static size_t rec_size(const unsigned char *r) { uint32_t k; memcpy(&k, r + 8, 4); return 12 + 20 * (size_t)k + 40; }
 static void flip(const char *p, off_t at) {
     int fd = open(p, O_RDWR); unsigned char c;
     if (pread(fd, &c, 1, at) == 1) { c ^= 0x01; if (pwrite(fd, &c, 1, at) != 1) perror("pwrite"); }
@@ -57,7 +66,7 @@ int main(void) {
     setenv("HDGL_QUIET", "1", 1);
     zchg_store_t st; char p[512];
 
-    /* 1. write, close, reopen: everything loads, the seal matches */
+    /* 1. write, close, reopen: everything loads, every sign matches */
     wipe(DIR_);
     CHECK(open_s(&st, SEC) == 0, "open new");
     CHECK(zchg_store_seal_state(&st) == 1, "new store sealed");
@@ -113,37 +122,116 @@ int main(void) {
     CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == 1 && count_live(&st) == 609, "writes after crash recovery");
     zchg_store_close(&st);
 
-    /* 5. two seal slots: a torn newest seal falls back to the one before it */
-    char sp[512]; snprintf(sp, sizeof sp, "%s/seal.hdgl", DIR_);
-    size_t slot = 8 + 8 + 4 + 8 * 8 + 20 + 8;
-    CHECK(fsize(sp) == (off_t)(2 * slot), "seal file holds two slots");
-    unsigned char sl[2][200]; int fd = open(sp, O_RDONLY);
-    CHECK(pread(fd, sl, 2 * slot, 0) == (ssize_t)(2 * slot), "read slots"); close(fd);
-    /* slot layout: magic(8) gen(8) n(4) lens(8n) sig(20) */
-    uint64_t g0, g1; memcpy(&g0, (unsigned char *)sl + 8, 8); memcpy(&g1, (unsigned char *)sl + slot + 8, 8);
-    CHECK(g0 + 1 == g1 || g1 + 1 == g0, "slots hold consecutive generations");
-    off_t newest = (g1 > g0) ? (off_t)slot : 0;
-    /* an altered byte in the last statement's frames: refused, not rolled back */
+    /* 5. the sign log: one record per statement, chained */
+    char sp[512]; snprintf(sp, sizeof sp, "%s/signs.hdgl", DIR_);
     {
-        int big = biggest_strand(); strand_path(p, sizeof p, big);
-        off_t last = fsize(p) - 3;
-        flip(p, last);
-        CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == -1 && count_live(&st) == 0, "altered last statement: refused");
+        size_t fl; unsigned char *f = slurp(sp, &fl);
+        int nrec = 0; size_t off = 16, offs[2048];
+        CHECK(f && fl > 16 && memcmp(f, "HDGLSIGN", 8) == 0, "sign log header");
+        while (f && off + 12 <= fl && nrec < 2048) { offs[nrec++] = off; off += rec_size(f + off); }
+        CHECK(off == fl, "sign log is whole records");
+        /* statements so far: 1 batch + 100 puts + 1 delete + 10 puts = 112 */
+        CHECK(nrec == 112, "one record per statement");
+        uint64_t s1, sl; memcpy(&s1, f + offs[0], 8); memcpy(&sl, f + offs[nrec - 1], 8);
+        CHECK(s1 == 1 && sl == 112, "records numbered 1..112");
+        /* swap two records of the same size: refused */
+        size_t a = offs[50], b = offs[51], rs = rec_size(f + a);
+        if (rec_size(f + b) == rs) {
+            unsigned char *g = malloc(fl); memcpy(g, f, fl);
+            memcpy(g + a, f + b, rs); memcpy(g + b, f + a, rs);
+            spit(sp, g, fl);
+            CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == -1 && count_live(&st) == 0, "reordered records: refused");
+            zchg_store_close(&st); free(g);
+        } else CHECK(0, "records 51 and 52 differ in size");
+        /* drop a middle record: refused */
+        {
+            unsigned char *g = malloc(fl); size_t r0 = offs[60], r1 = offs[61];
+            memcpy(g, f, r0); memcpy(g + r0, f + r1, fl - r1);
+            spit(sp, g, fl - (r1 - r0));
+            CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == -1, "dropped record: refused");
+            zchg_store_close(&st); free(g);
+        }
+        /* a record twice: refused */
+        {
+            size_t r0 = offs[70], r1 = offs[71];
+            unsigned char *g = malloc(fl + (r1 - r0));
+            memcpy(g, f, r1); memcpy(g + r1, f + r0, r1 - r0); memcpy(g + r1 + (r1 - r0), f + r1, fl - r1);
+            spit(sp, g, fl + (r1 - r0));
+            CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == -1, "duplicated record: refused");
+            zchg_store_close(&st); free(g);
+        }
+        /* an altered byte in the last statement's frames: refused, nothing cut */
+        spit(sp, f, fl);
+        {
+            int big = biggest_strand(); strand_path(p, sizeof p, big);
+            off_t last = fsize(p) - 3;
+            flip(p, last);
+            CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == -1 && count_live(&st) == 0, "altered last statement: refused");
+            zchg_store_close(&st);
+            CHECK(fsize(p) == last + 3, "altered last statement: nothing cut");
+            flip(p, last);
+        }
+        /* a torn last record: that statement is lost, the rest loads */
+        spit(sp, f, fl - 5);
+        CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == 1, "torn last record: the rest matches");
+        CHECK(count_live(&st) == 608, "torn last record: only the last statement is lost");
         zchg_store_close(&st);
-        CHECK(fsize(p) == last + 3, "altered last statement: nothing cut");
-        flip(p, last);
+        CHECK(fsize(sp) == (off_t)offs[nrec - 1], "torn record cut off");
+        /* rolled back by cutting whole records: loads the older state (not detected, as with any MAC chain) */
+        free(f);
     }
-    flip(sp, newest + (off_t)slot - 12);                       /* tear the newest seal (its signature bytes) */
-    CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == 1, "torn newest seal: older seal matches");
-    CHECK(count_live(&st) == 608, "torn newest seal: only the last statement is lost");
-    zchg_store_close(&st);
 
-    /* 6. seal file removed from a sealed store: refused, nothing cut */
+    /* 6. sign log removed from a signed store: refused, nothing cut */
+    off_t keep = fsize(p);
     unlink(sp);
-    CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == -1 && count_live(&st) == 0, "missing seal: refused");
+    CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == -1 && count_live(&st) == 0, "missing sign log: refused");
+    zchg_store_close(&st);
+    CHECK(fsize(p) == keep, "missing sign log: nothing cut");
+
+    /* 6b. a crash in the first statement of a new store: cut off, store empty */
+    wipe(DIR_);
+    pid = fork();
+    if (pid == 0) {
+        zchg_store_t c; open_s(&c, SEC);
+        zchg_store_batch_begin(&c); put_n(&c, 0, 30000);
+        _exit(0);
+    }
+    waitpid(pid, &wst, 0);
+    CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == 1 && count_live(&st) == 0, "crashed first statement: cut off");
+    put_n(&st, 0, 5); zchg_store_close(&st);
+    CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == 1 && count_live(&st) == 5, "writes after a crashed first statement");
     zchg_store_close(&st);
 
-    /* 7. a store from before the seal (each frame signed): checked once, then sealed */
+    /* 6c. every bit of a small store, flipped one at a time: never loads altered data */
+    wipe(DIR_);
+    open_s(&st, SEC);
+    for (int i = 0; i < 6; i++) { zchg_store_batch_begin(&st); put_n(&st, 3 * i, 3 * i + 3); zchg_store_batch_end(&st); }
+    zchg_store_close(&st);
+    {
+        int ok = 1, tried = 0, rolled = 0;
+        char fpath[9][512]; unsigned char *orig[9]; size_t olen[9];
+        for (int fi = 0; fi <= 8; fi++) {
+            if (fi < 8) strand_path(fpath[fi], sizeof fpath[fi], fi); else snprintf(fpath[fi], sizeof fpath[fi], "%s", sp);
+            orig[fi] = slurp(fpath[fi], &olen[fi]);
+        }
+        for (int fi = 0; fi <= 8; fi++) {
+            for (size_t at = 0; at < olen[fi]; at++) for (int bit = 0; bit < 8; bit++) {
+                unsigned char *g = malloc(olen[fi]); memcpy(g, orig[fi], olen[fi]); g[at] ^= (unsigned char)(1 << bit);
+                spit(fpath[fi], g, olen[fi]); free(g); tried++;
+                zchg_store_t q; open_s(&q, SEC);
+                int sst = zchg_store_seal_state(&q), live = count_live(&q);
+                /* allowed: refused, or (sign log only) whole trailing statements cut off */
+                if (sst == 1) { if (fi < 8 || live % 3 != 0 || live >= 18) ok = 0; else rolled++; }
+                zchg_store_close(&q);
+                for (int r = 0; r <= 8; r++) spit(fpath[r], orig[r], olen[r]);
+            }
+        }
+        for (int fi = 0; fi <= 8; fi++) free(orig[fi]);
+        printf("bit flips: %d tried, %d rolled back whole statements (flips in the last record), rest refused\n", tried, rolled);
+        CHECK(ok, "every flipped bit refused or cut whole statements");
+    }
+
+    /* 7. a store from before the seal (each frame signed): checked once, then signed */
     wipe(DIR_); mkdir(DIR_, 0755);
     for (int i = 0; i < 300; i++) {
         char k[32], v[64]; snprintf(k, sizeof k, "old/%d", i); snprintf(v, sizeof v, "{\"i\":%d}", i);
@@ -191,8 +279,7 @@ int main(void) {
     }
     CHECK(open_s(&st, SEC) == 0 && zchg_store_seal_state(&st) == -1 && count_live(&st) == 0, "old store with a bad frame refused");
     zchg_store_close(&st);
-    snprintf(sp, sizeof sp, "%s/seal.hdgl", DIR_);
-    CHECK(fsize(sp) <= 0, "refused store: no seal written");
+    CHECK(fsize(sp) <= 0, "refused store: no sign written");
 
     /* 9. no secret: no seal, everything loads */
     wipe(DIR_);

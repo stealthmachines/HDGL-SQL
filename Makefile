@@ -47,7 +47,7 @@ MIGRATE_BIN      = hdgl_from_sqlite
 MIGRATE_BACK_SRC = hdgl_to_sqlite.c
 MIGRATE_BACK_BIN = hdgl_to_sqlite
 
-.PHONY: all shared test test-sql test-seal asm test-asm test-asm-sql test-asm-prep sqlite3 test-sqlite3-py bench-asm metal-extract shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
+.PHONY: all shared test test-sql test-seal asm test-asm test-asm-sql test-asm-prep sqlite3 test-sqlite3-py test-sqlite3-c bench-asm bench-sign metal-extract shell resign bench-sql bench bench-sqlite migrate migrate-back clean help
 
 all: $(OBJDIR) $(LIB_STATIC)
 	@echo "Built: $(LIB_STATIC)"
@@ -94,6 +94,14 @@ test-sqlite3-py: sqlite3
 	@LD_LIBRARY_PATH=$(CURDIR)/$(SQLITE3_DIR) ldd $$($(PY3) -c "import _sqlite3; print(_sqlite3.__file__)") | grep sqlite
 	@LD_LIBRARY_PATH=$(CURDIR)/$(SQLITE3_DIR) $(PY3) tests/py_sqlite3_compat.py /tmp/hdgl_pyc_hdgl.db > /tmp/hdgl_pyc_hdgl.txt 2>&1
 	@diff /tmp/hdgl_pyc_real.txt /tmp/hdgl_pyc_hdgl.txt && echo "Python sqlite3 on HDGL-SQL: $$(grep -c . /tmp/hdgl_pyc_hdgl.txt) lines, the same as on SQLite. PASS" || (echo "Python sqlite3 compat FAIL"; exit 1)
+
+# a C program for the sqlite3 C API, built against SQLite and against HDGL-SQL: same output
+test-sqlite3-c: sqlite3 tests/test_sqlite3_api.c
+	$(CC) $(CFLAGS) -o test_sqlite3_real tests/test_sqlite3_api.c -lsqlite3
+	$(CC) $(CFLAGS) -I$(SQLITE3_DIR) -o test_sqlite3_hdgl tests/test_sqlite3_api.c $(SQLITE3_DIR)/libhdgl_sqlite3.a $(LDFLAGS)
+	@./test_sqlite3_real /tmp/hdgl_capi_real.db > /tmp/hdgl_capi_real.txt 2>&1
+	@HDGL_QUIET=1 ./test_sqlite3_hdgl /tmp/hdgl_capi_hdgl.db > /tmp/hdgl_capi_hdgl.txt 2>&1
+	@diff /tmp/hdgl_capi_real.txt /tmp/hdgl_capi_hdgl.txt && echo "sqlite3 C API on HDGL-SQL: $$(grep -c . /tmp/hdgl_capi_hdgl.txt) lines, the same as on SQLite. PASS" || (echo "sqlite3 C API compat FAIL"; exit 1)
 
 $(LIB_SHARED): $(OBJECTS)
 	$(CC) -shared -o $@ $^ $(LDFLAGS)
@@ -169,6 +177,10 @@ test-seal: all tests/test_seal.c
 	@./test_seal && echo "Seal tests PASS" || (echo "Seal tests FAIL"; exit 1)
 	@rm -f test_seal
 
+bench-sign: all bench_sign.c
+	$(CC) $(CFLAGS) -I$(INCDIR) -o bench_sign bench_sign.c $(LIB_STATIC) $(LDFLAGS)
+	@./bench_sign
+
 bench-sql: all bench_sql.c
 	$(CC) $(CFLAGS) -I$(INCDIR) -o bench_sql bench_sql.c $(LIB_STATIC) $(LDFLAGS) -lsqlite3
 	@./bench_sql
@@ -184,7 +196,7 @@ resign: tools/hdgl_resign.c all
 clean:
 	@rm -rf $(OBJDIR) $(LIB_STATIC) $(LIB_SHARED) $(TEST_BIN) $(TEST_SRC) \
 	        $(BENCH_BIN) $(BENCH_SQLITE_BIN) $(MIGRATE_BIN) $(MIGRATE_BACK_BIN) \
-	        $(SHELL_BIN) $(RESIGN_BIN) test_sql bench_sql bench_asm test_asm test_asm_sql test_asm_prep hdgl_metal_extract $(SQLITE3_DIR)
+	        $(SHELL_BIN) $(RESIGN_BIN) test_sql test_sqlite3_real test_sqlite3_hdgl bench_sql bench_sign bench_asm test_asm test_asm_sql test_asm_prep hdgl_metal_extract $(SQLITE3_DIR)
 	@echo "Cleaned"
 
 # ============================================================================
@@ -247,6 +259,7 @@ help:
 	@echo "  make bench-asm     Raw store speed, asm vs C"
 	@echo "  make shell         Build hdglsql, the sqlite3-style shell"
 	@echo "  make resign        Build hdgl_resign (carry a v0.2 store to v0.3 signing)"
+	@echo "  make bench-sign    One sign per statement: speed, bit statistics, cost in the store"
 	@echo "  make bench-sql     Same SQL through HDGL-SQL and SQLite (needs libsqlite3-dev)"
 	@echo "  make bench         Build + run HDGL-SQL throughput benchmark (direct C API)"
 	@echo "  make bench-sqlite  Build + run SQLite C API benchmark (WAL, apples-to-apples)"

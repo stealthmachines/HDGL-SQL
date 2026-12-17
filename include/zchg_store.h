@@ -102,7 +102,7 @@ extern "C" {
 #define ZCHG_ERR_WRONG_SHARD    (-2)    /* key belongs to a different shard */
 #define ZCHG_ERR_INDEX_OOM      (-3)    /* index rehash failed (OOM) */
 #define ZCHG_ERR_NOT_FOUND      (-4)    /* delete of a key that is not live */
-#define ZCHG_ERR_SEAL           (-5)    /* the database did not match its seal: writes refused */
+#define ZCHG_ERR_SEAL           (-5)    /* the database did not match its signs: writes refused */
 
 /* ============================================================================
  * Record (in-memory representation of the latest frame for a phi_addr)
@@ -171,7 +171,7 @@ typedef struct {
     /* v0.3: one row list per record_type, so a type scan touches only its rows */
     void                   *_types;         /* _type_list_t[], _ntypes entries */
     uint32_t                _ntypes, _types_cap;
-    void                   *_seal;          /* v0.3: the one seal of the whole database (when a secret is set) */
+    void                   *_seal;          /* v0.3: one sign per statement (when a secret is set) */
     void                   *_slabs;         /* v0.3: record slabs (records are freed with the store) */
 } zchg_store_t;
 
@@ -223,11 +223,21 @@ void zchg_store_close(zchg_store_t *store);
 int  zchg_store_flush(zchg_store_t *store);
 
 /*
- * zchg_store_seal_state — the database's one seal (v0.3): 1 = checked and
- * matching, 0 = no secret (no seal), -1 = did not match (nothing loaded,
- * writes refused). The seal is rewritten at the end of every statement.
+ * zchg_store_seal_state - one sign per statement (v0.3): 1 = every statement's
+ * sign checked and matching, 0 = no secret (no signs), -1 = did not match
+ * (nothing loaded, writes refused). Each statement appends its 32-byte sign
+ * to signs.hdgl when it ends.
  */
 int  zchg_store_seal_state(const zchg_store_t *store);
+
+/* the 32-byte sign of one statement writing `n` bytes (statement 1, strand 0,
+ * a new store): the store's own code path, for tests and benches */
+void zchg_sign_statement(const char *secret, size_t secret_len, const void *msg, size_t n, uint8_t out[32]);
+/* the same with the secret taken in once */
+typedef struct zchg_sign_key zchg_sign_key_t;
+zchg_sign_key_t *zchg_sign_key_new(const char *secret, size_t secret_len);
+void zchg_sign_with(const zchg_sign_key_t *key, const void *msg, size_t n, uint8_t out[32]);
+void zchg_sign_key_free(zchg_sign_key_t *key);
 
 /* 1: open prints no boot summary (the sqlite3 library sets it). */
 extern int zchg_store_quiet;
