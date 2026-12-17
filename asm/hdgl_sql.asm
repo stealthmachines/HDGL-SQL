@@ -1,5 +1,5 @@
 ; ============================================================================
-; hdgl_sql.asm  —  the SQL words of HDGL-SQL v0.3, hand-written x86-64 (NASM)
+; hdgl_sql.asm  —  the SQL words of HDGL-SQL v0.4, hand-written x86-64 (NASM)
 ;
 ; Included by hdgl_store.asm (same scope, both builds). It reads and writes
 ; the same records the C front end (src/hdgl_sql.c) does, so a database made

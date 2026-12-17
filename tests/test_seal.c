@@ -1,4 +1,4 @@
-/* test_seal.c - one sign per statement (v0.3) */
+/* test_seal.c - one sign per statement (v0.4) */
 #define _POSIX_C_SOURCE 200809L
 #include "zchg_core.h"
 #include "zchg_store.h"

@@ -1,5 +1,10 @@
 /*
- * zchg_store.h  —  HDGL-sql v0.3: Strand-Native Persistent Store
+ * zchg_store.h  —  HDGL-sql v0.4: Strand-Native Persistent Store
+ *
+ * v0.4 additions
+ * ──────────────
+ * • One sign per statement (signs.hdgl), from the Z[phi] ladder and an
+ *   add-rotate-xor fold: no multiply, no prime, no third-party algorithm.
  *
  * v0.3 additions
  * ──────────────
@@ -171,7 +176,7 @@ typedef struct {
     /* v0.3: one row list per record_type, so a type scan touches only its rows */
     void                   *_types;         /* _type_list_t[], _ntypes entries */
     uint32_t                _ntypes, _types_cap;
-    void                   *_seal;          /* v0.3: one sign per statement (when a secret is set) */
+    void                   *_seal;          /* v0.4: one sign per statement (when a secret is set) */
     void                   *_slabs;         /* v0.3: record slabs (records are freed with the store) */
 } zchg_store_t;
 
@@ -223,7 +228,7 @@ void zchg_store_close(zchg_store_t *store);
 int  zchg_store_flush(zchg_store_t *store);
 
 /*
- * zchg_store_seal_state - one sign per statement (v0.3): 1 = every statement's
+ * zchg_store_seal_state - one sign per statement (v0.4): 1 = every statement's
  * sign checked and matching, 0 = no secret (no signs), -1 = did not match
  * (nothing loaded, writes refused). Each statement appends its 20-byte sign
  * to signs.hdgl when it ends.

@@ -1,5 +1,5 @@
 /*
- * hdgl_sql.c  —  HDGL-SQL v0.3: SQLite-style front end on the strand store
+ * hdgl_sql.c  —  HDGL-SQL v0.4: SQLite-style front end on the strand store
  *
  * Plain C, no third-party code. Tokenizer -> recursive-descent parser ->
  * small planner (index probes, hash joins) -> row loop over the store's
@@ -1168,7 +1168,7 @@ static void p_create(parser *p, stmt *s) {
         if (accept_kw(p, "PRIMARY")) {
             expect_kw(p, "KEY"); expect_op(p, "(");
             char *c = ident(p);
-            if (accept_op(p, ",")) { perr(p, "composite PRIMARY KEY is not supported in v0.3"); return; }
+            if (accept_op(p, ",")) { perr(p, "composite PRIMARY KEY is not supported in v0.4"); return; }
             expect_op(p, ")");
             for (int i = 0; i < s->ndefs; i++) if (c && !strcasecmp(s->defs[i].name, c)) s->defs[i].pk = 1;
             continue;
@@ -1182,7 +1182,7 @@ static void p_create(parser *p, stmt *s) {
             for (int i = 0; i < s->ndefs; i++) if (c && !strcasecmp(s->defs[i].name, c)) s->defs[i].reft = rt;
             continue;
         }
-        if (is_kw(P(p), "UNIQUE") || is_kw(P(p), "CHECK") || is_kw(P(p), "CONSTRAINT")) { perr(p, "UNIQUE / CHECK / CONSTRAINT are not supported in v0.3"); return; }
+        if (is_kw(P(p), "UNIQUE") || is_kw(P(p), "CHECK") || is_kw(P(p), "CONSTRAINT")) { perr(p, "UNIQUE / CHECK / CONSTRAINT are not supported in v0.4"); return; }
         GROW(p, s->defs, s->ndefs, cap, coldef);
         coldef *d = &s->defs[s->ndefs++];
         memset(d, 0, sizeof *d);
@@ -1205,11 +1205,11 @@ static void p_create(parser *p, stmt *s) {
                 expr *e = p_unary(p);
                 if (e && e->op == X_LIT) { d->has_def = 1; d->def = e->lit; }
                 else if (e && e->op == X_NEG && e->a && e->a->op == X_LIT) { d->has_def = 1; d->def = e->a->lit; if (v_isint(d->def)) d->def = v_negate(p->a, d->def); else if (d->def.t == T_REAL) d->def.r = -d->def.r; }
-                else { perr(p, "DEFAULT must be a literal in v0.3"); return; }
+                else { perr(p, "DEFAULT must be a literal in v0.4"); return; }
             }
             else if (accept_kw(p, "REFERENCES")) { d->reft = ident(p); if (accept_op(p, "(")) { ident(p); expect_op(p, ")"); } }
             else if (is_kw(P(p), "UNIQUE") || is_kw(P(p), "CHECK") || is_kw(P(p), "COLLATE") || is_kw(P(p), "GENERATED") || is_kw(P(p), "CONSTRAINT")) {
-                perr(p, "UNIQUE / CHECK / COLLATE / GENERATED are not supported in v0.3"); return;
+                perr(p, "UNIQUE / CHECK / COLLATE / GENERATED are not supported in v0.4"); return;
             }
             else break;
             if (p->err) return;
@@ -1370,7 +1370,7 @@ static schema *schema_from_sql(const char *sql, char **err) {
             sc->key = i;
         }
         if (s.defs[i].reft) {
-            if (sc->ref >= 0) { if (err) *err = xstrdup("v0.3 allows one REFERENCES column per table (it becomes the row's lattice parent)"); free_schema(sc); return NULL; }
+            if (sc->ref >= 0) { if (err) *err = xstrdup("v0.4 allows one REFERENCES column per table (it becomes the row's lattice parent)"); free_schema(sc); return NULL; }
             sc->ref = i;
         }
     }

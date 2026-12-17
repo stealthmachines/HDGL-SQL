@@ -1,4 +1,4 @@
-# HDGL-SQL v0.3 — Strand-Native Persistent Store + SQL layer
+# HDGL-SQL v0.4 — Strand-Native Persistent Store + SQL layer
 #
 # Targets:
 #   make             - build static library (libhdglsql.a)
@@ -122,7 +122,7 @@ $(TEST_SRC):
 	@printf '#define _POSIX_C_SOURCE 200809L\n#include "zchg_store.h"\n#include <stdio.h>\n#include <string.h>\n#include <stdlib.h>\nint main(void) {\n    zchg_store_t s;\n    system("rm -rf /tmp/hdglsql_smoke");\n    if (zchg_store_open(&s, "/tmp/hdglsql_smoke", "test-secret", 11) != 0) return 1;\n    const char *json = "{\\"x\\":1}";\n    if (zchg_store_put(&s, "k:1", "t", NULL, json, strlen(json)) != 0) return 1;\n    zchg_store_record_t *r = zchg_store_get(&s, "k:1");\n    if (!r || strcmp(r->payload, json) != 0) return 1;\n    zchg_store_flush(&s); zchg_store_close(&s);\n    system("rm -rf /tmp/hdglsql_smoke");\n    system("rm -rf /tmp/hdglsql_smoke64");\n    if (zchg_store_open_ex(&s, "/tmp/hdglsql_smoke64", "test-secret", 11, 64, 8192, 0, 1) != 0) return 1;\n    for (int i = 0; i < 200; i++) { char k[32]; snprintf(k, sizeof(k), "key:%%d", i); if (zchg_store_put(&s, k, "t", NULL, "{\\"n\\":1}", 7) != 0) return 1; }\n    if (s.strand_count != 64) return 1;\n    if (s.index_used != 200) return 1;\n    zchg_store_flush(&s); zchg_store_close(&s);\n    system("rm -rf /tmp/hdglsql_smoke64");\n    system("rm -rf /tmp/hdglsql_shard1");\n    uint32_t sh = zchg_store_shard_of("k:1", 2);\n    uint32_t other = 1 - sh;\n    if (zchg_store_open_ex(&s, "/tmp/hdglsql_shard1", "sec", 3, 8, 0, other, 2) != 0) return 1;\n    if (zchg_store_put(&s, "k:1", "t", NULL, "{\\"a\\":1}", 7) != ZCHG_ERR_WRONG_SHARD) return 1;\n    zchg_store_close(&s);\n    system("rm -rf /tmp/hdglsql_shard1");\n    return 0;\n}\n' > $@
 
 # ============================================================================
-# v0.3: SQL shell, SQL tests, v0.2 -> v0.3 re-sign tool
+# SQL shell, SQL tests, v0.2 / v0.3-branch -> v0.4 re-sign tool
 # ============================================================================
 
 SHELL_BIN  = hdglsql
@@ -256,7 +256,7 @@ help:
 	@echo "  make metal-extract Tool: copy the store off an hdgl_router64 disk image for the C build"
 	@echo "  make bench-asm     Raw store speed, asm vs C"
 	@echo "  make shell         Build hdglsql, the sqlite3-style shell"
-	@echo "  make resign        Build hdgl_resign (carry a v0.2 store to v0.3 signing)"
+	@echo "  make resign        Build hdgl_resign (carry a v0.2 or v0.3-branch store to v0.4 signing)"
 	@echo "  make bench-sign    One sign per statement: speed, bit statistics, cost in the store"
 	@echo "  make bench-sql     Same SQL through HDGL-SQL and SQLite (needs libsqlite3-dev)"
 	@echo "  make bench         Build + run HDGL-SQL throughput benchmark (direct C API)"

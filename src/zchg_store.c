@@ -51,7 +51,7 @@ typedef struct {
 } _strand_wbuf_t;
 
 /* ----------------------------------------------------------------------------
- * One sign per statement (v0.3). Frames carry no signature of their own:
+ * One sign per statement (v0.4). Frames carry no signature of their own:
  * every statement is signed as a whole, over exactly the bytes it wrote,
  * chained to the statement before it (see "one sign per statement" below).
  * A store whose frames carry their own signature (v0.2 carried over with

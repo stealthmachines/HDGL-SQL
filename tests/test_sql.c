@@ -1,5 +1,5 @@
 /*
- * test_sql.c — HDGL-SQL v0.3 SQL layer tests.  `make test-sql`
+ * test_sql.c — HDGL-SQL v0.4 SQL layer tests.  `make test-sql`
  */
 #define _POSIX_C_SOURCE 200809L
 #include "hdgl_sql.h"

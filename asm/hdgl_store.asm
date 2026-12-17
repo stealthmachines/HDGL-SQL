@@ -1,5 +1,5 @@
 ; ============================================================================
-; hdgl_store.asm  —  HDGL-SQL v0.3 store core, hand-written x86-64 (NASM)
+; hdgl_store.asm  —  HDGL-SQL v0.4 store core, hand-written x86-64 (NASM)
 ;
 ; One source, two builds:
 ;   hosted  nasm -f elf64 hdgl_store.asm            Linux, raw syscalls, no libc
