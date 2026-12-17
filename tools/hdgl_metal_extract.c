@@ -44,14 +44,14 @@ int main(int argc, char **argv) {
     uint64_t end[NSTR] = { 0 }, nrec = 0;
     for (uint64_t off = 16; fl >= 16 && off + 12 <= fl; nrec++) {
         uint32_t k = le32(log + off + 8);
-        if (k == 0 || k > NSTR || off + 12 + 20ULL * k + 40 > fl) break;
+        if (k == 0 || k > NSTR || off + 12 + 20ULL * k + 28 > fl) break;
         for (uint32_t i = 0; i < k; i++) {
             const unsigned char *e = log + off + 12 + 20 * i;
             uint32_t s = le32(e);
             uint64_t x = le64(e + 4) + le64(e + 12);
             if (s < NSTR && x > end[s]) end[s] = x;
         }
-        off += 12 + 20ULL * k + 40;
+        off += 12 + 20ULL * k + 28;
     }
     mkdir(argv[2], 0755);
     char path[4096];

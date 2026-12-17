@@ -1,7 +1,7 @@
 /* bench_sign.c - one sign per statement, on one core.
  *
  *   speed      statements per second for one statement of 64 B, 256 B, 4 KiB, 1 MiB
- *   avalanche  one input bit flipped: share of the 256 output bits that change
+ *   avalanche  one input bit flipped: share of the 160 output bits that change
  *   key        one key bit flipped: the same
  *   bias       each output bit over many messages: how far from one half
  *   store      statements per second with signs on and off
@@ -19,15 +19,15 @@
 #include <unistd.h>
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
-static uint64_t rng = 0x9e3779b97f4a7c15ull;
+static uint64_t rng = 0x0123456789ABCDEFull;
 static uint64_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
 static void fill(uint8_t *p, size_t n) { for (size_t i = 0; i < n; i++) p[i] = (uint8_t)rnd(); }
-static int pop256(const uint8_t *a, const uint8_t *b) { int c = 0; for (int i = 0; i < 32; i++) c += __builtin_popcount(a[i] ^ b[i]); return c; }
+static int pop160(const uint8_t *a, const uint8_t *b) { int c = 0; for (int i = 0; i < 20; i++) c += __builtin_popcount(a[i] ^ b[i]); return c; }
 
 static zchg_sign_key_t *SK;
 static double rate(int once, const uint8_t *m, size_t n) {          /* statements per second, best of 5 */
     const char *key = "bench-secret-32-bytes-long-key!!";
-    uint8_t o[32]; double best = 0;
+    uint8_t o[20]; double best = 0;
     long reps = (long)(2e7 / (n + 64)); if (reps < 3) reps = 3;
     for (int r = 0; r < 5; r++) {
         double t0 = now();
@@ -40,13 +40,13 @@ static double rate(int once, const uint8_t *m, size_t n) {          /* statement
 
 static void stats(void) {
     const char *key = "stats-secret";
-    uint8_t m[64], o0[32], o1[32];
+    uint8_t m[64], o0[20], o1[20];
     double sum = 0, mn = 1, mx = 0; long cnt = 0;
     for (int t = 0; t < 200; t++) {
         fill(m, 64); zchg_sign_statement(key, strlen(key), m, 64, o0);
         for (int b = 0; b < 512; b++) {
             m[b / 8] ^= (uint8_t)(1 << (b % 8)); zchg_sign_statement(key, strlen(key), m, 64, o1); m[b / 8] ^= (uint8_t)(1 << (b % 8));
-            double x = pop256(o0, o1) / 256.0; sum += x; cnt++; if (x < mn) mn = x; if (x > mx) mx = x;
+            double x = pop160(o0, o1) / 160.0; sum += x; cnt++; if (x < mn) mn = x; if (x > mx) mx = x;
         }
     }
     double ks = 0, kmn = 1, kmx = 0; long kc = 0;
@@ -55,18 +55,18 @@ static void stats(void) {
         zchg_sign_statement(k, 16, m, 64, o0);
         for (int b = 0; b < 128; b++) {
             k[b / 8] ^= (char)(1 << (b % 8)); zchg_sign_statement(k, 16, m, 64, o1); k[b / 8] ^= (char)(1 << (b % 8));
-            double x = pop256(o0, o1) / 256.0; ks += x; kc++; if (x < kmn) kmn = x; if (x > kmx) kmx = x;
+            double x = pop160(o0, o1) / 160.0; ks += x; kc++; if (x < kmn) kmn = x; if (x > kmx) kmx = x;
         }
     }
-    static long ones[256]; memset(ones, 0, sizeof ones);
+    static long ones[160]; memset(ones, 0, sizeof ones);
     const long N = 100000;
     for (long i = 0; i < N; i++) {
         uint8_t c[8]; for (int j = 0; j < 8; j++) c[j] = (uint8_t)(i >> (8 * j));
         zchg_sign_statement(key, strlen(key), c, 8, o0);
-        for (int b = 0; b < 256; b++) ones[b] += (o0[b / 8] >> (b % 8)) & 1;
+        for (int b = 0; b < 160; b++) ones[b] += (o0[b / 8] >> (b % 8)) & 1;
     }
     double worst = 0;
-    for (int b = 0; b < 256; b++) { double d = (double)ones[b] / N - 0.5; if (d < 0) d = -d; if (d > worst) worst = d; }
+    for (int b = 0; b < 160; b++) { double d = (double)ones[b] / N - 0.5; if (d < 0) d = -d; if (d > worst) worst = d; }
     printf("  avalanche %.4f (min %.3f max %.3f)  key %.4f (min %.3f max %.3f)  worst bit bias %.4f\n",
            sum / cnt, mn, mx, ks / kc, kmn, kmx, worst);
 }

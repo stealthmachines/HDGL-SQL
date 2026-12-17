@@ -54,12 +54,10 @@ typedef struct {
  * One sign per statement (v0.3). Frames carry no signature of their own:
  * every statement is signed as a whole, over exactly the bytes it wrote,
  * chained to the statement before it (see "one sign per statement" below).
- * Stores from before (one seal for the whole database in seal.hdgl, or a
- * signature on every frame) are checked once on open and signed as one
- * statement if they pass.
+ * A store whose frames carry their own signature (v0.2 carried over with
+ * hdgl_resign) is checked once on open and signed as one statement if it
+ * passes.
  * ------------------------------------------------------------------------- */
-#include "hdgl_substrate.h"
-
 #define _SF_VER        4                    /* sealed frame: compact header, no signature field */
 typedef struct __attribute__((packed)) {
     uint8_t  version, type;
@@ -69,131 +67,37 @@ typedef struct __attribute__((packed)) {
     uint64_t timestamp;
 } _sframe_hdr_t;                            /* 26 bytes */
 
-typedef struct {
-    hdgl_sub_t u;                           /* the running chain */
-    uint8_t    part[4];                     /* bytes of an unfinished word */
-    uint32_t   np;
-    uint64_t   len;                         /* bytes taken in */
-} _chain_t;
-
-#define _SEAL_MAGIC "HDGLSEAL"
-
-static void _len_in(hdgl_sub_t *u, uint64_t n) {
-    uint8_t l[8];
-    for (int k = 0; k < 8; k++) l[k] = (uint8_t)(n >> (8 * k));
-    hdgl_sub_absorb(u, l, 8);
-}
-static void _chain_init(_chain_t *c, const char *key, size_t klen, uint32_t strand) {
-    memset(c, 0, sizeof *c);
-    hdgl_sub_reset(&c->u);
-    _len_in(&c->u, klen);
-    hdgl_sub_absorb(&c->u, key, klen);
-    _len_in(&c->u, strand);
-}
-static void _chain_feed(_chain_t *c, const uint8_t *p, size_t n) {
-    c->len += n;
-    if (c->np) {
-        while (c->np < 4 && n) { c->part[c->np++] = *p++; n--; }
-        if (c->np < 4) return;
-        hdgl_sub_absorb(&c->u, c->part, 4); c->np = 0;
-    }
-    size_t whole = n & ~(size_t)3;
-    if (whole) hdgl_sub_absorb(&c->u, p, whole);
-    for (size_t k = whole; k < n; k++) c->part[c->np++] = p[k];
-}
-/* several chains fed at once: four at a time side by side */
-static void _chain_feed_many(_chain_t **c, const uint8_t **p, size_t *n, int m) {
-    int k = 0;
-    for (; k + 4 <= m; k += 4) {
-        /* finish unfinished words first, so the four streams are word aligned */
-        for (int j = 0; j < 4; j++) {
-            _chain_t *x = c[k + j];
-            if (!x->np) continue;
-            size_t take = 4 - x->np; if (take > n[k + j]) take = n[k + j];
-            _chain_feed(x, p[k + j], take); p[k + j] += take; n[k + j] -= take;
-        }
-        size_t common = (size_t)-1;
-        for (int j = 0; j < 4; j++) { if (c[k + j]->np) common = 0; if (n[k + j] / 4 < common) common = n[k + j] / 4; }
-        if (common) {
-            hdgl_sub_t u[4]; const uint8_t *q[4];
-            for (int j = 0; j < 4; j++) { u[j] = c[k + j]->u; q[j] = p[k + j]; }
-            hdgl_sub_absorb4(u, q, common);
-            for (int j = 0; j < 4; j++) { c[k + j]->u = u[j]; c[k + j]->len += 4 * common; p[k + j] += 4 * common; n[k + j] -= 4 * common; }
-        }
-        for (int j = 0; j < 4; j++) _chain_feed(c[k + j], p[k + j], n[k + j]);
-    }
-    for (; k < m; k++) _chain_feed(c[k], p[k], n[k]);
-}
-static void _chain_digest(const _chain_t *c, uint8_t out[20]) {
-    hdgl_sub_t u = c->u;
-    if (c->np) hdgl_sub_absorb(&u, c->part, c->np);        /* the zero-padded tail */
-    _len_in(&u, c->len);
-    hdgl_sub_squeeze(&u, out, 20);
-}
-static void _seal_sig(const zchg_store_t *store, const uint8_t (*dig)[20], uint32_t n,
-                      uint64_t gen, const uint64_t *lens, uint8_t out[20]) {
-    hdgl_sub_t u;
-    hdgl_sub_reset(&u);
-    _len_in(&u, store->secret_len);
-    hdgl_sub_absorb(&u, store->cluster_secret, store->secret_len);
-    _len_in(&u, gen);
-    _len_in(&u, n);
-    for (uint32_t s = 0; s < n; s++) { _len_in(&u, lens[s]); hdgl_sub_absorb(&u, dig[s], 20); }
-    hdgl_sub_squeeze(&u, out, 20);
-}
-/* slot = magic 8 | gen 8 | n 4 | lens 8n | sig 20 | whole 8
- * "whole" is an unkeyed mix of the slot's other bytes: it tells a slot torn
- * by a crash during its own write (then the slot before it is used) from a
- * whole slot that does not match the strands (then nothing loads). */
-static size_t _seal_slot_size(uint32_t n) { return 8 + 8 + 4 + 8 * (size_t)n + 20 + 8; }
-static void _slot_whole(const uint8_t *slot, size_t sz, uint8_t out[8]) {
-    hdgl_sub_t u;
-    hdgl_sub_reset(&u);
-    hdgl_sub_absorb(&u, slot, sz - 8);
-    hdgl_sub_squeeze(&u, out, 8);
-}
-
 /* ---- one sign per statement ------------------------------------------------
- * Every statement gets its own sign: 32 bytes over exactly the bytes it wrote,
+ * Every statement gets its own sign: 20 bytes over exactly the bytes it wrote,
  * chained to the sign of the statement before it, kept in signs.hdgl (append
- * only). Built from the substrate's operators alone (nested keyed passes,
- * the inner result never shown):
+ * only). Built from the pure Z[phi] / 2^64 mix alone (hdgl_phimix.h: SCALE_PHI,
+ * NORM, ROTL, xor with the key pair):
  *
- *   strand pass   each strand the statement wrote: four lanes, each keyed
- *                 (secret, lane, strand, where its bytes start), take the
- *                 bytes as they are written; 32 bytes out (8 per lane)
- *   inner pass    four keyed lanes take the previous sign, the statement
- *                 number, and each strand's (number, start, length, 32 bytes)
- *   outer pass    four lanes keyed apart from the inner ones take the inner
- *                 32 bytes and the statement number; their 32 bytes are the sign
+ *   strand chain  each strand the statement wrote: a ring pair started from
+ *                 (k0, k1, strand), takes where its bytes start (8 bytes),
+ *                 then the bytes as they are written, one step per 4-byte
+ *                 word; finalized with their length into (d0, d1)
+ *   seal          two coupled ring pairs started from (k0, k1, statement
+ *                 number) take the previous sign and k, then each strand's
+ *                 (d0, d1, length, index); the Even-Mansour key sandwich;
+ *                 the 20 bytes out are the sign
  *
- * A lane is one substrate register (Omega and the tower); four lanes keyed
- * apart run side by side. Before any lane is read it takes four blank words,
- * so no output is the tower's next step after the last input.
- *
- * signs.hdgl: "HDGLSIGN", u32 version, u32 strands, then one record per
+ * signs.hdgl: "HDGLSIGN", u32 version 2, u32 strands, then one record per
  * statement: u64 number | u32 k | k x (u32 strand, u64 start, u64 length) |
- * sign[32] | whole[8]. "whole" is an unkeyed mix of the record's other bytes:
- * it tells a record torn by a crash (the last one: an unfinished statement,
- * cut off) from a whole record that does not match (nothing loads).
+ * sign[20] | whole[8]. "whole" is the same mix under the empty secret over the
+ * record's other bytes: it tells a record torn by a crash (the last one: an
+ * unfinished statement, cut off) from a whole record that does not match
+ * (nothing loads).
  * ------------------------------------------------------------------------- */
 #define _SG_MAGIC  "HDGLSIGN"
-#define _SG_VER    1
+#define _SG_VER    2                        /* 2: the Z[phi] mix */
 #define _SG_HDR    16
-#define _SG_INNER  1
-#define _SG_COMB   2
-#define _SG_OUTER  3
+#define _SG_SIGN   20
 
 typedef struct {
-    hdgl_sub_t u[4];                        /* four lanes */
-    uint8_t    part[4];
-    uint32_t   np;
-    uint64_t   len;
-} _lane4_t;
-
-typedef struct {
-    _lane4_t  l;                            /* this statement's bytes of the strand */
+    hdgl_phimix_chain_t c;                  /* this statement's bytes of the strand */
     uint64_t  start;                        /* where they start */
+    uint64_t  len;                          /* how many */
     int       on;                           /* the statement wrote this strand */
 } _sstrand_t;
 
@@ -201,96 +105,62 @@ typedef struct {
     _sstrand_t *st;                         /* one per strand */
     uint64_t   *vlen;                       /* bytes of each strand signed or being signed */
     uint64_t    stmt;                       /* number of the last statement signed */
-    uint8_t     prev[32];                   /* its sign */
+    uint8_t     prev[_SG_SIGN];             /* its sign */
     uint64_t    flen;                       /* bytes of signs.hdgl in use */
     int         fd;                         /* signs.hdgl */
     int         on;                         /* signing in use (a secret is set) */
     int         bad;                        /* the database did not verify: writes refused */
     int         dirty;                      /* bytes written since the last sign */
-    char        legacy[768];                /* seal.hdgl of a one-seal store, removed once adopted */
-    hdgl_sub_t  key[3][4];                  /* each role's four lanes with the secret taken in (made once) */
+    hdgl_phimix_key_t key;                  /* (k0, k1) from the secret, made once */
+    hdgl_phimix_key_t open;                 /* (k0, k1) from the empty secret: the whole check */
 } _seal_t;
 
-static void _put64(uint8_t *p, uint64_t v);
-/* a role's four lanes after the secret and (role, lane): the same for every
- * pass of that role, so taken in once per store */
-static void _l4_key(hdgl_sub_t k[4], const char *secret, size_t slen, uint32_t role) {
-    for (int j = 0; j < 4; j++) {
-        hdgl_sub_reset(&k[j]);
-        _len_in(&k[j], slen);
-        hdgl_sub_absorb(&k[j], secret, slen);
-        _len_in(&k[j], (uint64_t)role << 8 | (uint64_t)j);
-    }
-}
-static void _l4_init(_lane4_t *L, const hdgl_sub_t k[4], const uint64_t *w, int nw) {
-    uint8_t b[16];
-    memcpy(L->u, k, sizeof L->u);
-    L->np = 0; L->len = 0;
-    for (int i = 0; i < nw; i++) _put64(b + 8 * i, w[i]);
-    const uint8_t *q[4] = { b, b, b, b };
-    hdgl_sub_absorb4(L->u, q, 2 * (size_t)nw);
-}
-static void _l4_feed(_lane4_t *L, const uint8_t *p, size_t n) {
-    L->len += n;
-    if (L->np) {
-        while (L->np < 4 && n) { L->part[L->np++] = *p++; n--; }
-        if (L->np < 4) return;
-        for (int j = 0; j < 4; j++) hdgl_sub_absorb(&L->u[j], L->part, 4);
-        L->np = 0;
-    }
-    size_t words = n / 4;
-    if (words) { const uint8_t *q[4] = { p, p, p, p }; hdgl_sub_absorb4(L->u, q, words); }
-    for (size_t k = 4 * words; k < n; k++) L->part[L->np++] = p[k];
-}
-static void _l4_final(const _lane4_t *L, uint8_t out[32]) {
-    /* the zero-padded tail, the length, four blank words: the same words for
-     * every lane, taken in side by side */
-    uint8_t b[28] = { 0 };
-    size_t o = 0;
-    if (L->np) { memcpy(b, L->part, L->np); o = 4; }
-    _put64(b + o, L->len);
-    hdgl_sub_t u[4];
-    memcpy(u, L->u, sizeof u);
-    const uint8_t *q[4] = { b, b, b, b };
-    hdgl_sub_absorb4(u, q, (o + 8 + 16) / 4);
-    hdgl_sub_squeeze4(u, out, 8);
-}
 static void _put64(uint8_t *p, uint64_t v) { for (int k = 0; k < 8; k++) p[k] = (uint8_t)(v >> (8 * k)); }
 static void _put32(uint8_t *p, uint32_t v) { for (int k = 0; k < 4; k++) p[k] = (uint8_t)(v >> (8 * k)); }
 static uint64_t _get64(const uint8_t *p) { uint64_t v = 0; for (int k = 7; k >= 0; k--) v = v << 8 | p[k]; return v; }
 static uint32_t _get32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
-/* the strand pass of strand s, from byte `start` */
-static void _sstrand_begin(const hdgl_sub_t (*key)[4], _sstrand_t *x, uint32_t s, uint64_t start) {
-    uint64_t w[2] = { s, start };
-    _l4_init(&x->l, key[_SG_INNER - 1], w, 2);
-    x->start = start; x->on = 1;
+/* the strand chain of strand s, from byte `start` */
+static void _sstrand_begin(const hdgl_phimix_key_t *K, _sstrand_t *x, uint32_t s, uint64_t start) {
+    uint8_t b[8];
+    _put64(b, start);
+    hdgl_phimix_chain_init(&x->c, K, s);
+    hdgl_phimix_chain_feed(&x->c, K, b, 8);
+    x->start = start; x->len = 0; x->on = 1;
+}
+static void _sstrand_feed(const hdgl_phimix_key_t *K, _sstrand_t *x, const uint8_t *p, size_t n) {
+    hdgl_phimix_chain_feed(&x->c, K, p, n);
+    x->len += n;
+}
+static void _sstrand_final(const hdgl_phimix_key_t *K, const _sstrand_t *x, uint64_t d[2]) {
+    hdgl_phimix_chain_final(&x->c, K, x->len, d);
 }
 
-/* a statement's sign from its record body (number, k, entries) and its strands' 32 bytes */
-static void _sign_of(const hdgl_sub_t (*key)[4], const uint8_t prev[32], const uint8_t *body, uint32_t k,
-                     const uint8_t (*sd)[32], uint8_t out[32]) {
-    uint64_t stmt = _get64(body);
-    _lane4_t L;
-    uint64_t w[2] = { stmt, k };
-    _l4_init(&L, key[_SG_COMB - 1], w, 2);
-    _l4_feed(&L, prev, 32);
-    for (uint32_t i = 0; i < k; i++) {
-        _l4_feed(&L, body + 12 + 20 * (size_t)i, 20);           /* strand, start, length */
-        _l4_feed(&L, sd[i], 32);
-    }
-    uint8_t inner[32];
-    _l4_final(&L, inner);
-    _l4_init(&L, key[_SG_OUTER - 1], &stmt, 1);
-    _l4_feed(&L, inner, 32);
-    _l4_final(&L, out);
+/* a statement's sign from its record body (number, k, entries) and its strands' (d0, d1) */
+static void _sign_of(const hdgl_phimix_key_t *K, const uint8_t prev[_SG_SIGN], const uint8_t *body, uint32_t k,
+                     const uint64_t (*d)[2], uint8_t out[_SG_SIGN]) {
+    hdgl_phimix_seal_t S;
+    hdgl_phimix_seal_begin(&S, K, _get64(body));
+    S.s0 ^= _get64(prev);                                   /* the sign before it, and k */
+    S.s1 ^= _get64(prev + 8);
+    S.s3 ^= (uint64_t)_get32(prev + 16) | (uint64_t)k << 32;
+    hdgl_phimix_seal_rounds(&S, K, 4);
+    for (uint32_t i = 0; i < k; i++) hdgl_phimix_seal_strand(&S, K, d[i], _get64(body + 12 + 20 * (size_t)i + 12));
+    hdgl_phimix_seal_end(&S, K, out);
 }
-static size_t _sg_rec_size(uint32_t k) { return 12 + 20 * (size_t)k + 32 + 8; }
-static void _sg_whole(const uint8_t *rec, size_t sz, uint8_t out[8]) {
-    hdgl_sub_t u;
-    hdgl_sub_reset(&u);
-    hdgl_sub_absorb(&u, rec, sz - 8);
-    hdgl_sub_squeeze(&u, out, 8);
+static size_t _sg_rec_size(uint32_t k) { return 12 + 20 * (size_t)k + _SG_SIGN + 8; }
+static void _sg_whole(const hdgl_phimix_key_t *open, const uint8_t *rec, size_t sz, uint8_t out[8]) {
+    hdgl_phimix_chain_t c;
+    hdgl_phimix_seal_t S;
+    uint64_t d[2];
+    uint8_t o[20];
+    hdgl_phimix_chain_init(&c, open, 0);
+    hdgl_phimix_chain_feed(&c, open, rec, sz - 8);
+    hdgl_phimix_chain_final(&c, open, sz - 8, d);
+    hdgl_phimix_seal_begin(&S, open, 0);
+    hdgl_phimix_seal_strand(&S, open, d, sz - 8);
+    hdgl_phimix_seal_end(&S, open, o);
+    memcpy(out, o, 8);
 }
 
 /* end of a statement: sign the bytes it wrote and append the record */
@@ -303,8 +173,8 @@ static int _seal_write(zchg_store_t *store) {
     if (!k) return 0;
     size_t sz = _sg_rec_size(k);
     uint8_t *rec = malloc(sz + _SG_HDR);
-    uint8_t (*sd)[32] = malloc(32 * (size_t)k);
-    if (!rec || !sd) { free(rec); free(sd); return -1; }
+    uint64_t (*d)[2] = malloc(sizeof(*d) * (size_t)k);
+    if (!rec || !d) { free(rec); free(d); return -1; }
     uint8_t *r = rec + _SG_HDR;
     _put64(r, se->stmt + 1); _put32(r + 8, k);
     uint32_t i = 0;
@@ -312,25 +182,25 @@ static int _seal_write(zchg_store_t *store) {
         _sstrand_t *x = &se->st[s];
         if (!x->on) continue;
         uint8_t *e = r + 12 + 20 * (size_t)i;
-        _put32(e, s); _put64(e + 4, x->start); _put64(e + 12, x->l.len);
-        _l4_final(&x->l, sd[i]);
+        _put32(e, s); _put64(e + 4, x->start); _put64(e + 12, x->len);
+        _sstrand_final(&se->key, x, d[i]);
         x->on = 0; i++;
     }
-    uint8_t sign[32];
-    _sign_of((const hdgl_sub_t (*)[4])se->key, se->prev, r, k, (const uint8_t (*)[32])sd, sign);
-    memcpy(r + sz - 40, sign, 32);
-    _sg_whole(r, sz, r + sz - 8);
+    uint8_t sign[_SG_SIGN];
+    _sign_of(&se->key, se->prev, r, k, (const uint64_t (*)[2])d, sign);
+    memcpy(r + sz - 8 - _SG_SIGN, sign, _SG_SIGN);
+    _sg_whole(&se->open, r, sz, r + sz - 8);
     uint8_t *w = r; size_t wn = sz; off_t at = (off_t)se->flen;
     if (se->flen == 0) {                                         /* the file's header first */
         memcpy(rec, _SG_MAGIC, 8); _put32(rec + 8, _SG_VER); _put32(rec + 12, n);
         w = rec; wn = sz + _SG_HDR; at = 0;
     }
     ssize_t got = pwrite(se->fd, w, wn, at);
-    free(rec); free(sd);
+    free(rec); free(d);
     if (got != (ssize_t)wn) return -1;
     se->flen = (uint64_t)at + wn;
     se->stmt++;
-    memcpy(se->prev, sign, 32);
+    memcpy(se->prev, sign, _SG_SIGN);
     return 0;
 }
 
@@ -347,8 +217,8 @@ static void _sign_take(zchg_store_t *store, uint32_t s, const uint8_t *p, size_t
     _seal_t *se = (_seal_t *)store->_seal;
     if (!se || !se->on || se->bad || !n) return;
     _sstrand_t *x = &se->st[s];
-    if (!x->on) _sstrand_begin((const hdgl_sub_t (*)[4])se->key, x, s, se->vlen[s]);
-    _l4_feed(&x->l, p, n);
+    if (!x->on) _sstrand_begin(&se->key, x, s, se->vlen[s]);
+    _sstrand_feed(&se->key, x, p, n);
     se->vlen[s] += n;
     se->dirty = 1;
 }
@@ -858,62 +728,6 @@ static uint8_t *_read_all(int fd, size_t *len) {
     return buf;
 }
 
-/* a one-seal store (the format before signs): check its seal.
- * -1 no seal slot at all, 0 a seal that does not match, 1 matches (len cut to
- * the sealed lengths) */
-static int _legacy_seal(zchg_store_t *store, int fd, uint8_t **buf, size_t *len) {
-    uint32_t n = store->strand_count;
-    size_t sz = _seal_slot_size(n);
-    uint8_t *slots = calloc(2, sz);
-    if (!slots) return 0;
-    ssize_t got = pread(fd, slots, 2 * sz, 0);
-    int have[2] = { 0, 0 }, whole[2] = { 0, 0 };
-    uint64_t g[2] = { 0, 0 };
-    for (int i = 0; i < 2; i++)
-        if (got >= (ssize_t)((i + 1) * sz) && memcmp(slots + i * sz, _SEAL_MAGIC, 8) == 0) {
-            uint8_t w[8];
-            have[i] = 1; memcpy(&g[i], slots + i * sz + 8, 8);
-            _slot_whole(slots + i * sz, sz, w);
-            whole[i] = memcmp(w, slots + (i + 1) * sz - 8, 8) == 0;
-        }
-    int pick = -1;
-    if (whole[0] && whole[1]) pick = g[1] > g[0];
-    else if (whole[0]) pick = 0;
-    else if (whole[1]) pick = 1;
-    int r = !have[0] && !have[1] ? -1 : 0;
-    if (pick >= 0) {
-        const uint8_t *slot = slots + pick * sz;
-        uint32_t sn; memcpy(&sn, slot + 16, 4);
-        uint64_t gen; memcpy(&gen, slot + 8, 8);
-        uint64_t *lens = malloc(8 * (size_t)n);
-        uint8_t (*dig)[20] = malloc(sizeof(*dig) * n);
-        _chain_t *ch = calloc(n, sizeof(_chain_t));
-        if (sn == n && lens && dig && ch) {
-            memcpy(lens, slot + 20, 8 * (size_t)n);
-            int ok = 1;
-            for (uint32_t s = 0; s < n && ok; s++) if (lens[s] > len[s]) ok = 0;
-            if (ok) {
-                _chain_t *c[64]; const uint8_t *p[64]; size_t m[64]; int k = 0;
-                for (uint32_t s = 0; s < n; s++) {
-                    _chain_init(&ch[s], store->cluster_secret, store->secret_len, s);
-                    c[k] = &ch[s]; p[k] = buf[s]; m[k] = (size_t)lens[s]; k++;
-                    if (k == 64) { _chain_feed_many(c, p, m, k); k = 0; }
-                }
-                if (k) _chain_feed_many(c, p, m, k);
-                for (uint32_t s = 0; s < n; s++) _chain_digest(&ch[s], dig[s]);
-                uint8_t sig[20];
-                _seal_sig(store, (const uint8_t (*)[20])dig, n, gen, lens, sig);
-                uint8_t d = 0;
-                for (int i = 0; i < 20; i++) d |= sig[i] ^ slot[20 + 8 * (size_t)n + i];
-                if (d == 0) { r = 1; for (uint32_t s = 0; s < n; s++) len[s] = (size_t)lens[s]; }
-            }
-        }
-        free(lens); free(dig); free(ch);
-    }
-    free(slots);
-    return r;
-}
-
 /* check signs.hdgl record by record against the strands.
  * 1: every whole record matches (vlen = the signed lengths, *flen = the bytes
  * of the file in use; a torn last record is left out); 0: something does not */
@@ -921,12 +735,12 @@ static int _signs_check(zchg_store_t *store, const uint8_t *f, size_t fl, uint8_
     _seal_t *se = (_seal_t *)store->_seal;
     uint32_t n = store->strand_count;
     for (uint32_t s = 0; s < n; s++) se->vlen[s] = 0;
-    se->stmt = 0; memset(se->prev, 0, 32); se->flen = 0;
+    se->stmt = 0; memset(se->prev, 0, _SG_SIGN); se->flen = 0;
     if (fl < _SG_HDR) return 0;
     if (memcmp(f, _SG_MAGIC, 8) != 0 || _get32(f + 8) != _SG_VER || _get32(f + 12) != n) return 0;
     size_t off = _SG_HDR;
-    uint8_t (*sd)[32] = malloc(32 * (size_t)n);
-    if (!sd) return 0;
+    uint64_t (*d)[2] = malloc(sizeof(*d) * (size_t)n);
+    if (!d) return 0;
     int ok = 1;
     while (off < fl) {
         if (fl - off < 12) break;                                 /* torn */
@@ -939,7 +753,7 @@ static int _signs_check(zchg_store_t *store, const uint8_t *f, size_t fl, uint8_
         if (fl - off < sz) break;                                 /* torn */
         const uint8_t *r = f + off;
         uint8_t w[8];
-        _sg_whole(r, sz, w);
+        _sg_whole(&se->open, r, sz, w);
         if (memcmp(w, r + sz - 8, 8) != 0) { if (off + sz < fl) ok = 0; break; }   /* only the last may be torn */
         if (_get64(r) != se->stmt + 1) { ok = 0; break; }
         uint32_t last = 0;
@@ -950,23 +764,23 @@ static int _signs_check(zchg_store_t *store, const uint8_t *f, size_t fl, uint8_
             if (s >= n || (i && s <= last) || start != se->vlen[s] || l == 0 || start + l > len[s] || start + l < start) { ok = 0; break; }
             last = s;
             _sstrand_t x;
-            _sstrand_begin((const hdgl_sub_t (*)[4])se->key, &x, s, start);
-            _l4_feed(&x.l, buf[s] + start, (size_t)l);
-            _l4_final(&x.l, sd[i]);
+            _sstrand_begin(&se->key, &x, s, start);
+            _sstrand_feed(&se->key, &x, buf[s] + start, (size_t)l);
+            _sstrand_final(&se->key, &x, d[i]);
         }
         if (!ok) break;
-        uint8_t sign[32], d = 0;
-        _sign_of((const hdgl_sub_t (*)[4])se->key, se->prev, r, k, (const uint8_t (*)[32])sd, sign);
-        for (int i = 0; i < 32; i++) d |= sign[i] ^ r[sz - 40 + i];
-        if (d) { ok = 0; break; }
+        uint8_t sign[_SG_SIGN], dd = 0;
+        _sign_of(&se->key, se->prev, r, k, (const uint64_t (*)[2])d, sign);
+        for (int i = 0; i < _SG_SIGN; i++) dd |= sign[i] ^ r[sz - 8 - _SG_SIGN + i];   /* constant time */
+        if (dd) { ok = 0; break; }
         for (uint32_t i = 0; i < k; i++) {
             const uint8_t *e = r + 12 + 20 * (size_t)i;
             se->vlen[_get32(e)] = _get64(e + 4) + _get64(e + 12);
         }
-        se->stmt++; memcpy(se->prev, sign, 32);
+        se->stmt++; memcpy(se->prev, sign, _SG_SIGN);
         off += sz;
     }
-    free(sd);
+    free(d);
     se->flen = off;
     return ok;
 }
@@ -975,10 +789,8 @@ static int _signs_check(zchg_store_t *store, const uint8_t *f, size_t fl, uint8_
  *   no secret            - load every frame, no checks, no signs
  *   signs match          - cut off any unsigned tail (an unfinished statement), load
  *   no signed statement yet:
- *     one seal (seal.hdgl) - a store from before the signs: check its seal once;
- *                            if it matches, load it and sign it as statement 1
- *     legacy frames only   - a store from before the seal: check each frame's own
- *                            signature once; if all pass, load it and sign it
+ *     legacy frames only   - frames that carry their own signature (hdgl_resign):
+ *                            check each once; if all pass, load it and sign it
  *     new frames only      - the first statement did not finish (signs.hdgl was
  *                            begun): cut off; without signs.hdgl: refuse
  *     nothing              - a new store
@@ -1003,33 +815,23 @@ static int _boot(zchg_store_t *store) {
     if (!f) { rc = -1; goto out; }
     int begun = fl >= _SG_HDR, adopt = 0;
     if (begun && !_signs_check(store, f, fl, buf, len)) { se->bad = 1; goto out; }
-    if (!begun) { se->stmt = 0; se->flen = 0; memset(se->prev, 0, 32); for (uint32_t s = 0; s < n; s++) se->vlen[s] = 0; }
+    if (!begun) { se->stmt = 0; se->flen = 0; memset(se->prev, 0, _SG_SIGN); for (uint32_t s = 0; s < n; s++) se->vlen[s] = 0; }
     if (se->stmt > 0) {
         for (uint32_t s = 0; s < n; s++) len[s] = (size_t)se->vlen[s];
     } else {
-        char path[768];
-        snprintf(path, sizeof path, "%s/seal.hdgl", store->store_dir);
-        int lfd = open(path, O_RDONLY);
-        int r = lfd >= 0 ? _legacy_seal(store, lfd, buf, len) : -1;
-        if (lfd >= 0) close(lfd);
-        if (r == 0) { se->bad = 1; goto out; }
-        if (r == 1) adopt = 1;
-        else {
-            int old = 0, neu = 0, fail = 0;
-            for (uint32_t s = 0; s < n && !fail; s++) {
-                size_t off = 0; _fr_t fr;
-                while (_next_frame(buf[s], len[s], &off, &fr)) {
-                    if (fr.sealed) neu = 1;
-                    else if (_legacy_ok(store, &fr)) old = 1;
-                    else { fail = 1; break; }
-                }
-                if (off != len[s]) neu = 1;                /* bytes that are not whole frames */
+        int old = 0, neu = 0, fail = 0;
+        for (uint32_t s = 0; s < n && !fail; s++) {
+            size_t off = 0; _fr_t fr;
+            while (_next_frame(buf[s], len[s], &off, &fr)) {
+                if (fr.sealed) neu = 1;
+                else if (_legacy_ok(store, &fr)) old = 1;
+                else { fail = 1; break; }
             }
-            if (fail || (old && neu) || (neu && !begun)) { se->bad = 1; goto out; }
-            if (neu) for (uint32_t s = 0; s < n; s++) len[s] = 0;     /* the unfinished first statement */
-            if (old) adopt = 1;
+            if (off != len[s]) neu = 1;                /* bytes that are not whole frames */
         }
-        if (lfd >= 0) snprintf(se->legacy, sizeof se->legacy, "%s", path);
+        if (fail || (old && neu) || (neu && !begun)) { se->bad = 1; goto out; }
+        if (neu) for (uint32_t s = 0; s < n; s++) len[s] = 0;     /* the unfinished first statement */
+        if (old) adopt = 1;
     }
     if (fl > se->flen && ftruncate(se->fd, (off_t)se->flen) != 0) rc = -1;   /* a torn record */
     if (se->flen < _SG_HDR) {                      /* the file's header, before any statement */
@@ -1049,7 +851,6 @@ static int _boot(zchg_store_t *store) {
         for (uint32_t s = 0; s < n; s++) _sign_take(store, s, buf[s], len[s]);
         if (_seal_write(store) != 0) rc = -1;
     }
-    if (se->legacy[0] && rc == 0) unlink(se->legacy);   /* its seal is no longer the store's */
 out:
     for (uint32_t s = 0; s < n; s++) free(buf[s]);
     free(buf); free(len); free(f);
@@ -1170,7 +971,8 @@ int zchg_store_open_ex(zchg_store_t *store,
             fprintf(stderr, "[HDGL-sql] Cannot open sign file %s: %s\n", path, strerror(errno));
             goto fail;
         }
-        for (uint32_t r = 0; r < 3; r++) _l4_key(se->key[r], cluster_secret, secret_len, r + 1);
+        hdgl_phimix_key(&se->key, cluster_secret, secret_len);
+        hdgl_phimix_key(&se->open, "", 0);
         se->on = 1;
     }
 
@@ -1552,24 +1354,24 @@ int zchg_store_frames(zchg_store_t *store, uint64_t phi_filter, const char *type
 
 /* the sign one statement gets for writing `n` bytes at the start of strand
  * 0 as statement 1 of a new store: the same code path, for tests and benches */
-struct zchg_sign_key { hdgl_sub_t k[3][4]; };
+struct zchg_sign_key { hdgl_phimix_key_t k; };
 zchg_sign_key_t *zchg_sign_key_new(const char *secret, size_t secret_len) {
     zchg_sign_key_t *K = malloc(sizeof *K);
-    if (K) for (uint32_t r = 0; r < 3; r++) _l4_key(K->k[r], secret, secret_len, r + 1);
+    if (K) hdgl_phimix_key(&K->k, secret, secret_len);
     return K;
 }
 void zchg_sign_key_free(zchg_sign_key_t *K) { free(K); }
-void zchg_sign_with(const zchg_sign_key_t *K, const void *msg, size_t n, uint8_t out[32]) {
-    _sstrand_t x; uint8_t sd[32], body[32], prev[32] = { 0 };
-    _sstrand_begin((const hdgl_sub_t (*)[4])K->k, &x, 0, 0);
-    _l4_feed(&x.l, (const uint8_t *)msg, n);
-    _l4_final(&x.l, sd);
+void zchg_sign_with(const zchg_sign_key_t *K, const void *msg, size_t n, uint8_t out[20]) {
+    _sstrand_t x; uint64_t d[1][2]; uint8_t body[32], prev[_SG_SIGN] = { 0 };
+    _sstrand_begin(&K->k, &x, 0, 0);
+    _sstrand_feed(&K->k, &x, (const uint8_t *)msg, n);
+    _sstrand_final(&K->k, &x, d[0]);
     _put64(body, 1); _put32(body + 8, 1); _put32(body + 12, 0); _put64(body + 16, 0); _put64(body + 24, (uint64_t)n);
-    _sign_of((const hdgl_sub_t (*)[4])K->k, prev, body, 1, (const uint8_t (*)[32])&sd, out);
+    _sign_of(&K->k, prev, body, 1, (const uint64_t (*)[2])d, out);
 }
-void zchg_sign_statement(const char *secret, size_t secret_len, const void *msg, size_t n, uint8_t out[32]) {
+void zchg_sign_statement(const char *secret, size_t secret_len, const void *msg, size_t n, uint8_t out[20]) {
     zchg_sign_key_t K;
-    for (uint32_t r = 0; r < 3; r++) _l4_key(K.k[r], secret, secret_len, r + 1);
+    hdgl_phimix_key(&K.k, secret, secret_len);
     zchg_sign_with(&K, msg, n, out);
 }
 

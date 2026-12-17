@@ -54,7 +54,7 @@ Also `sql put <key> <type> <json>`, `sql get <key>`, `sql del <key>`, `sql begin
 | 2048 + | the module (`hdgl_store.bin`, ~26 KB) |
 | 4096 | the sign log's length (`HDGLSLOG`, u64), written after each record |
 | 4104 + s × 8192 | strand s, 4 MiB each, 8 strands |
-| 69640 + | `signs.hdgl`, 4 MiB: one 32-byte sign per statement |
+| 69640 + | `signs.hdgl`, 4 MiB: one 20-byte sign per statement (version 2) |
 
 Memory: the store state at 0x1000000, its arena from 0x1010000 up to 0x3E00000.
 `sql open` turns on SSE (the module copies with it). Time comes from the CMOS clock.
@@ -67,7 +67,7 @@ make metal-extract
 ./hdglsql -key my-secret ./from_metal
 ```
 
-Every statement's sign is checked exactly as for the C build's own files. A disk written by the earlier one-seal module is refused by this one (nothing is cut); `hdgl_metal_extract` does not read it either.
+Every statement's sign is checked exactly as for the C build's own files. A disk written by an earlier module (one seal, or version-1 signs) is refused by this one (nothing is cut); `hdgl_metal_extract` does not read it either.
 
 ## Limits, plainly
 

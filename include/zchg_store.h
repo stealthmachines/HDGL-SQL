@@ -225,18 +225,18 @@ int  zchg_store_flush(zchg_store_t *store);
 /*
  * zchg_store_seal_state - one sign per statement (v0.3): 1 = every statement's
  * sign checked and matching, 0 = no secret (no signs), -1 = did not match
- * (nothing loaded, writes refused). Each statement appends its 32-byte sign
+ * (nothing loaded, writes refused). Each statement appends its 20-byte sign
  * to signs.hdgl when it ends.
  */
 int  zchg_store_seal_state(const zchg_store_t *store);
 
-/* the 32-byte sign of one statement writing `n` bytes (statement 1, strand 0,
+/* the 20-byte sign of one statement writing `n` bytes (statement 1, strand 0,
  * a new store): the store's own code path, for tests and benches */
-void zchg_sign_statement(const char *secret, size_t secret_len, const void *msg, size_t n, uint8_t out[32]);
+void zchg_sign_statement(const char *secret, size_t secret_len, const void *msg, size_t n, uint8_t out[20]);
 /* the same with the secret taken in once */
 typedef struct zchg_sign_key zchg_sign_key_t;
 zchg_sign_key_t *zchg_sign_key_new(const char *secret, size_t secret_len);
-void zchg_sign_with(const zchg_sign_key_t *key, const void *msg, size_t n, uint8_t out[32]);
+void zchg_sign_with(const zchg_sign_key_t *key, const void *msg, size_t n, uint8_t out[20]);
 void zchg_sign_key_free(zchg_sign_key_t *key);
 
 /* 1: open prints no boot summary (the sqlite3 library sets it). */

@@ -55,7 +55,7 @@ static unsigned char *slurp(const char *p, size_t *n) {
 static void spit(const char *p, const unsigned char *b, size_t n) {
     FILE *fp = fopen(p, "wb"); if (n && fwrite(b, 1, n, fp) != n) perror("fwrite"); fclose(fp);
 }
-static size_t rec_size(const unsigned char *r) { uint32_t k; memcpy(&k, r + 8, 4); return 12 + 20 * (size_t)k + 40; }
+static size_t rec_size(const unsigned char *r) { uint32_t k; memcpy(&k, r + 8, 4); return 12 + 20 * (size_t)k + 28; }
 static void flip(const char *p, off_t at) {
     int fd = open(p, O_RDWR); unsigned char c;
     if (pread(fd, &c, 1, at) == 1) { c ^= 0x01; if (pwrite(fd, &c, 1, at) != 1) perror("pwrite"); }

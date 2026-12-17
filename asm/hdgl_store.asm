@@ -8,22 +8,22 @@
 ;
 ; It writes exactly the bytes the C build (src/zchg_store.c) writes:
 ;   strand files   v4 frames: 26-byte header + [type|ref|key|json] payload
-;   signs.hdgl     one record per statement: its 32-byte sign
+;   signs.hdgl     one record per statement: its 20-byte sign
 ; and every statement is signed on its own: the bytes it wrote, each strand
-; through four keyed lanes, then two nested keyed passes over the strands'
-; results and the sign before it (see ONE SIGN PER STATEMENT). On open every
+; through its own ring chain, then a coupled seal over the strands' results
+; and the sign before it (see ONE SIGN PER STATEMENT). On open every
 ; statement is checked; any altered byte or a wrong secret: nothing loads,
 ; writes refused. A statement that did not finish is cut off.
 ;
-; The substrate (hdgl_substrate.h): ring (a,b) with SCALE_PHI (a,b)->(a+b,a),
-; tower s -> s^2 - 2 mod 2^61-1, words of 4 bytes little end. Plainly: a
-; digital checksum keyed by a shared secret, not a cryptographic hash.
+; The mix (hdgl_phimix.h): pure Z[phi] / 2^64, the pair (a,b) = a*phi + b with
+; SCALE_PHI (a,b)->(a+b,a) and the norm b*b + a*b - a*a, words of 4 bytes
+; little end. Plainly: a digital checksum keyed by a shared secret, built
+; from the ring's operators; no outside cryptanalysis.
 ;
 ; Register use (hosted and internal): System V. Arguments rdi rsi rdx rcx r8
 ; r9, result rax, rbx rbp r12-r15 kept. phi-neutral: mov, not xor, to zero.
 ; ============================================================================
 
-%define P61         0x1FFFFFFFFFFFFFFF
 %define SF_VER      4
 %define FRAME_STORE 8
 %define MAXPAY      (1024*1024)
@@ -48,9 +48,10 @@
 %define H_CHUNKS    80      ; hosted: list of mapped chunks
 %define H_TS        88      ; the running statement's time (0 = take it)
 %define H_FD        96      ; i64[64]
-%define H_KEY       608     ; each role's four keyed lanes: 3 x 4 x 32 bytes
+%define H_KEY       608     ; (k0, k1) from the secret
+%define H_OPEN      624     ; (k0, k1) from the empty secret (the whole check)
 %define H_VLEN      992     ; u64[64] bytes of each strand signed or being signed
-%define H_PREV      1504    ; the last statement's sign (32)
+%define H_PREV      1504    ; the last statement's sign (20)
 %define H_FLEN      1536    ; u64 bytes of signs.hdgl in use
 %define H_SST       1544    ; ptr: this statement's strand passes, SS_SIZE each
                             ; (1552..4703 free)
@@ -64,19 +65,16 @@
 %define LOGCAP      65536
 %define H_SIZE      20480               ; + the SQL context (hdgl_sql.asm) at 8192
 
-; substrate register (32 bytes): a b s steps
-%define C_A 0
-%define C_B 8
-%define C_S 16
-%define C_STEPS 24
-; four lanes (lane4) and a strand pass (sstrand)
-%define L_PART  128         ; bytes of an unfinished word
-%define L_NP    132
-%define L_LEN   136         ; bytes taken in
-%define S_START 144         ; where the strand's bytes start
-%define S_ON    152         ; the statement wrote this strand
-%define SS_SIZE 160
-%define SG_HDR  16          ; "HDGLSIGN", u32 version 1, u32 strands
+; a strand chain (sstrand): the ring pair (a, b) and an unfinished word
+%define C_A     0
+%define C_B     8
+%define L_PART  16          ; bytes of an unfinished word
+%define L_NP    20
+%define S_START 24          ; where the strand's bytes start
+%define L_LEN   32          ; bytes taken in
+%define S_ON    40          ; the statement wrote this strand
+%define SS_SIZE 48
+%define SG_HDR  16          ; "HDGLSIGN", u32 version 2, u32 strands
 
 ; record (128 bytes)
 %define R_PHI   0
@@ -154,533 +152,368 @@ section .text
 %endif
 
 ; ════════════════════════════════════════════════════════════════════════════
-; THE SUBSTRATE
+; THE MIX: pure Z[phi] / 2^64 (hdgl_phimix.h)
 ; ════════════════════════════════════════════════════════════════════════════
+; A pair (a, b) is a*phi + b, every word wrapping mod 2^64. phi is never
+; written down; the rule phi^2 = phi + 1 gives the two operators:
+;   SCALE_PHI  (a, b) -> (a + b, a)
+;   NORM       N(a, b) = b*b + a*b - a*a  =  b*(a + b) - a*a
+; plus rol and xor with the key pair (k0, k1). add, mov, imul, sub, rol, xor.
 
-; .hz_reset  rdi = u          (1,0) -> three SCALE_PHI -> s = a = L2 = 3
-.hz_reset:
-    mov  qword [rdi + C_A], 1
-    mov  qword [rdi + C_B], 0
-    mov  qword [rdi + C_S], 3           ; read off the ring: (1,0)->(1,1)->(2,1)->(3,2)
-    mov  qword [rdi + C_STEPS], 0
-    ret
-
-; one word: rax = word; r8 a, r9 b, r10 s  (kept in registers across a run)
-; clobbers rax rdx r11
-%macro HZ_STEP 0
-    lea  r8, [r8 + rax + 1]             ; a += w + 1
-    lea  rax, [r8 + r9]                 ; SCALE_PHI
-    mov  r9, r8
-    mov  r8, rax
-    mov  r11, P61
-    mov  rax, r8
-    and  rax, r11
-    add  r10, rax
-    mov  rax, r9
-    and  rax, r11
-    add  r10, rax                       ; s + (a & p) + (b & p)  < 2^63
-    mov  rax, r10                       ; fold61
-    and  rax, r11
-    shr  r10, 61
-    add  r10, rax
-    cmp  r10, r11
-    jb   %%f1
-    sub  r10, r11
-%%f1:
-    mov  rax, r10                       ; AIR: s*s + p - 2, folded twice
-    mul  r10
-    lea  r10, [r11 - 2]
+%macro PM_SCALE 3                       ; (%1, %2) -> (%1 + %2, %1); clobbers %3
+    lea  %3, [%1 + %2]
+    mov  %2, %1
+    mov  %1, %3
+%endmacro
+%macro PM_NORM 4                        ; %3 = N(%1, %2); clobbers %4
+    lea  %3, [%1 + %2]
+    imul %3, %2
+    mov  %4, %1
+    imul %4, %1
+    sub  %3, %4
+%endmacro
+%macro PM_WORD 0                        ; rax = word into (r8, r9), r10 = k1; clobbers r11
+    xor  r8, rax
+    PM_SCALE r8, r9, rax
+    PM_NORM r8, r9, rax, r11
     add  rax, r10
-    adc  rdx, 0
-    shld rdx, rax, 3                    ; rdx = x >> 61
-    and  rax, r11
-    add  rax, rdx
-    mov  rdx, rax
-    shr  rdx, 61
-    and  rax, r11
-    add  rax, rdx
-    cmp  rax, r11
-    jb   %%f2
-    sub  rax, r11
-%%f2:
-    mov  r10, rax
-    lea  rax, [r8 + r9]                 ; SCALE_PHI
-    mov  r9, r8
-    mov  r8, rax
+    rol  rax, 31
+    xor  r9, rax
 %endmacro
 
-; .hz_absorb  rdi = u, rsi = p, rdx = n     whole words, then a zero-padded tail
-.hz_absorb:
+
+; .pm_key  rdi = K (k0, k1), rsi = secret, rdx = length
+.pm_key:
     push rbx
     push r12
-    mov  r8,  [rdi + C_A]
-    mov  r9,  [rdi + C_B]
-    mov  r10, [rdi + C_S]
-    mov  rcx, rdx
-    shr  rcx, 2                         ; words
-    mov  r12, rdx
-    and  r12, 3                         ; tail bytes
-    lea  rbx, [rcx + rcx]
-    add  [rdi + C_STEPS], rbx
-    test rcx, rcx
-    jz   .ab_tail
-.ab_loop:
-    mov  eax, [rsi]
-    add  rsi, 4
-    HZ_STEP
-    dec  rcx
-    jnz  .ab_loop
-.ab_tail:
-    test r12, r12
-    jz   .ab_done
-    mov  eax, 0
-    mov  ecx, 0
-.ab_tb:
-    movzx edx, byte [rsi + rcx]
-    shl  edx, cl
-    shl  edx, cl
-    shl  edx, cl
-    shl  edx, cl
-    shl  edx, cl
-    shl  edx, cl
-    shl  edx, cl
-    shl  edx, cl                        ; byte << 8k
-    or   eax, edx
-    inc  ecx
-    cmp  rcx, r12
-    jb   .ab_tb
-    HZ_STEP
-    add  qword [rdi + C_STEPS], 2
-.ab_done:
-    mov  [rdi + C_A], r8
-    mov  [rdi + C_B], r9
-    mov  [rdi + C_S], r10
-    pop  r12
-    pop  rbx
-    ret
-
-; .hz_len_in  rdi = u, rsi = n      eight bytes, little end
-.hz_len_in:
-    sub  rsp, 8
-    mov  [rsp], rsi
-    mov  rsi, rsp
-    mov  edx, 8
-    call .hz_absorb
-    add  rsp, 8
-    ret
-
-; .hz_squeeze  rdi = u, rsi = out, rdx = n     7 bytes a tower step
-.hz_squeeze:
-    push rbx
-    push r12
-    mov  r8,  [rdi + C_A]
-    mov  r9,  [rdi + C_B]
-    mov  r10, [rdi + C_S]
-    mov  r11, P61
-    mov  rbx, rdx                       ; bytes left
-.sq_loop:
-    test rbx, rbx
-    jz   .sq_done
-    lea  rax, [r8 + r9]                 ; SCALE_PHI
-    mov  r9, r8
-    mov  r8, rax
-    inc  qword [rdi + C_STEPS]
-    mov  rax, r8                        ; s = fold61(s + (a & p))
-    and  rax, r11
-    add  r10, rax
-    mov  rax, r10
-    and  rax, r11
-    shr  r10, 61
-    add  r10, rax
-    cmp  r10, r11
-    jb   .sq_f1
-    sub  r10, r11
-.sq_f1:
-    mov  rax, r10                       ; AIR
-    mul  r10
-    lea  rcx, [r11 - 2]
-    add  rax, rcx
-    adc  rdx, 0
-    shld rdx, rax, 3
-    and  rax, r11
-    add  rax, rdx
-    mov  rdx, rax
-    shr  rdx, 61
-    and  rax, r11
-    add  rax, rdx
-    cmp  rax, r11
-    jb   .sq_f2
-    sub  rax, r11
-.sq_f2:
-    mov  r10, rax
-    mov  ecx, 7
-.sq_out:
-    mov  [rsi], al
-    inc  rsi
-    shr  rax, 8
-    dec  rbx
-    jz   .sq_done
+    sub  rsp, 8                         ; the last, partial word
+    mov  r8, 1                          ; the unit (1, 0)
+    mov  r9, 0
+    mov  ecx, 64
+.pk_b:
+    PM_SCALE r8, r9, rax                ; the Fibonacci basis
     dec  ecx
-    jnz  .sq_out
-    jmp  .sq_loop
-.sq_done:
-    mov  [rdi + C_A], r8
-    mov  [rdi + C_B], r9
-    mov  [rdi + C_S], r10
+    jnz  .pk_b
+    xor  r8, rdx
+    mov  r12, rdx                       ; length
+    mov  rbx, 0                         ; o
+.pk_w:
+    mov  rax, r12
+    sub  rax, rbx
+    jz   .pk_f
+    cmp  rax, 8
+    jb   .pk_part
+    mov  rax, [rsi + rbx]
+    add  rbx, 8
+    jmp  .pk_x
+.pk_part:                               ; zero-padded, the length's low byte on top
+    mov  qword [rsp], 0
+    mov  ecx, 0
+.pk_pb:
+    lea  r10, [rbx + rcx]
+    cmp  r10, r12
+    jae  .pk_pe
+    mov  r11b, [rsi + r10]
+    mov  [rsp + rcx], r11b
+    inc  ecx
+    jmp  .pk_pb
+.pk_pe:
+    mov  [rsp + 7], r12b
+    mov  rax, [rsp]
+    mov  rbx, r12
+.pk_x:
+    xor  r8, rax
+    PM_SCALE r8, r9, rax
+    PM_NORM r8, r9, rax, rdx
+    rol  rax, 31
+    xor  r8, rax
+    PM_SCALE r8, r9, rax
+    jmp  .pk_w
+.pk_f:
+    mov  ecx, 8
+.pk_fr:
+    PM_SCALE r8, r9, rax
+    PM_NORM r8, r9, rax, rdx
+    rol  rax, 29
+    xor  r8, rax
+    dec  ecx
+    jnz  .pk_fr
+    mov  [rdi], r8
+    mov  [rdi + 8], r9
+    add  rsp, 8
     pop  r12
     pop  rbx
     ret
 
+; .pm_chain_init  rdi = chain, rsi = K, rdx = strand
+.pm_chain_init:
+    mov  r8, [rsi]
+    xor  r8, rdx
+    mov  r9, [rsi + 8]
+    add  r9, rdx
+    mov  ecx, 4
+.pci:
+    PM_SCALE r8, r9, rax
+    PM_NORM r8, r9, rax, r10
+    rol  rax, 31
+    xor  r8, rax
+    dec  ecx
+    jnz  .pci
+    mov  [rdi + C_A], r8
+    mov  [rdi + C_B], r9
+    mov  dword [rdi + L_NP], 0
+    ret
 
-; ── four chains side by side ───────────────────────────────────────────────
-; The tower's square is a long dependent chain; four independent chains let
-; the CPU overlap them. Each chain takes exactly the steps it takes alone.
-%macro HZ_STEP4 3                       ; %1 = k, %2 = a reg, %3 = s reg
-    mov  rdi, [rsp + 32 + 8*%1]
-    mov  eax, [rdi + rbp]
-    lea  %2, [%2 + rax + 1]             ; a += w + 1
-    mov  rsi, [rsp + 8*%1]
-    lea  rax, [%2 + rsi]                ; SCALE_PHI
-    mov  [rsp + 8*%1], %2
-    mov  rsi, %2
-    mov  %2, rax
-    and  rax, rbx                       ; s += (a & p) + (b & p)
-    add  %3, rax
-    and  rsi, rbx
-    add  %3, rsi
-    mov  rax, %3                        ; fold61
-    and  rax, rbx
-    shr  %3, 61
-    add  %3, rax
-    mov  rax, %3
-    sub  rax, rbx
-    cmovae %3, rax
-    mov  rax, %3                        ; AIR
-    mul  %3
-    lea  rsi, [rbx - 2]
-    add  rax, rsi
-    adc  rdx, 0
-    shld rdx, rax, 3
-    and  rax, rbx
-    add  rax, rdx
-    mov  rdx, rax
-    shr  rdx, 61
-    and  rax, rbx
-    add  rax, rdx
-    mov  rdx, rax
-    sub  rdx, rbx
-    cmovae rax, rdx
-    mov  %3, rax
-    mov  rsi, [rsp + 8*%1]              ; SCALE_PHI
-    lea  rax, [%2 + rsi]
-    mov  [rsp + 8*%1], %2
-    mov  %2, rax
-%endmacro
-
-; .hz_absorb4  rdi = chain*[4], rsi = data*[4], rdx = words (whole words of each)
-.hz_absorb4:
-    push rbx
-    push rbp
-    push r12
-    push r13
-    push r14
-    push r15
-    sub  rsp, 104                       ; b[4] +0, q[4] +32, chain[4] +64, words +96
-    mov  [rsp + 96], rdx
-    mov  ecx, 0
-.a4_ld:
-    mov  rax, [rdi + rcx*8]
-    mov  [rsp + 64 + rcx*8], rax
-    mov  rdx, [rax + C_B]
-    mov  [rsp + rcx*8], rdx
-    mov  rdx, [rsi + rcx*8]
-    mov  [rsp + 32 + rcx*8], rdx
-    inc  ecx
-    cmp  ecx, 4
-    jb   .a4_ld
-    mov  rax, [rsp + 64]
-    mov  r8,  [rax + C_A]
-    mov  r12, [rax + C_S]
-    mov  rax, [rsp + 72]
-    mov  r9,  [rax + C_A]
-    mov  r13, [rax + C_S]
-    mov  rax, [rsp + 80]
-    mov  r10, [rax + C_A]
-    mov  r14, [rax + C_S]
-    mov  rax, [rsp + 88]
-    mov  r11, [rax + C_A]
-    mov  r15, [rax + C_S]
-    mov  rbx, P61
-    mov  rcx, [rsp + 96]
-    mov  rbp, 0                         ; byte offset into each input
+; .pm_chain_feed  rdi = chain, rsi = K, rdx = p, rcx = n    4-byte words, little end
+.pm_chain_feed:
+    mov  r8, [rdi + C_A]
+    mov  r9, [rdi + C_B]
+    mov  r10, [rsi + 8]                 ; k1
+    mov  esi, [rdi + L_NP]
+    test esi, esi
+    jz   .pcf_w
+.pcf_p:                                 ; finish an unfinished word first
+    cmp  esi, 4
+    jae  .pcf_pf
     test rcx, rcx
-    jz   .a4_st
-.a4_loop:
-    push rcx
-    add  rsp, 8                         ; (the step macro addresses rsp: keep it put)
-    HZ_STEP4 0, r8,  r12
-    HZ_STEP4 1, r9,  r13
-    HZ_STEP4 2, r10, r14
-    HZ_STEP4 3, r11, r15
-    sub  rsp, 8
-    pop  rcx
-    add  rbp, 4
+    jz   .pcf_keep
+    mov  al, [rdx]
+    mov  [rdi + L_PART + rsi], al
+    inc  esi
+    inc  rdx
     dec  rcx
-    jnz  .a4_loop
-.a4_st:
-    mov  rcx, [rsp + 96]
-    add  rcx, rcx                       ; steps taken
-    mov  rax, [rsp + 64]
-    mov  [rax + C_A], r8
-    mov  [rax + C_S], r12
-    mov  rax, [rsp + 72]
-    mov  [rax + C_A], r9
-    mov  [rax + C_S], r13
-    mov  rax, [rsp + 80]
-    mov  [rax + C_A], r10
-    mov  [rax + C_S], r14
-    mov  rax, [rsp + 88]
-    mov  [rax + C_A], r11
-    mov  [rax + C_S], r15
-    mov  edx, 0
-.a4_sb:
-    mov  rax, [rsp + 64 + rdx*8]
-    mov  rsi, [rsp + rdx*8]
-    mov  [rax + C_B], rsi
-    add  [rax + C_STEPS], rcx
-    inc  edx
-    cmp  edx, 4
-    jb   .a4_sb
-    add  rsp, 104
-    pop  r15
-    pop  r14
-    pop  r13
-    pop  r12
-    pop  rbp
+    jmp  .pcf_p
+.pcf_pf:
+    mov  eax, [rdi + L_PART]
+    PM_WORD
+    mov  esi, 0
+.pcf_w:
+    cmp  rcx, 4
+    jb   .pcf_t
+    mov  eax, [rdx]
+    add  rdx, 4
+    sub  rcx, 4
+    PM_WORD
+    jmp  .pcf_w
+.pcf_t:
+    test rcx, rcx
+    jz   .pcf_keep
+    mov  al, [rdx]
+    mov  [rdi + L_PART + rsi], al
+    inc  esi
+    inc  rdx
+    dec  rcx
+    jmp  .pcf_t
+.pcf_keep:
+    mov  [rdi + L_NP], esi
+    mov  [rdi + C_A], r8
+    mov  [rdi + C_B], r9
+    ret
+
+; .pm_chain_final  rdi = chain, rsi = K, rdx = byte length, rcx = out (d0, d1)   chain unchanged
+.pm_chain_final:
+    push rbx
+    mov  r8, [rdi + C_A]
+    mov  r9, [rdi + C_B]
+    mov  r10, [rsi + 8]
+    mov  ebx, [rdi + L_NP]
+    test ebx, ebx
+    jz   .pcz_f
+    mov  eax, [rdi + L_PART]            ; the zero-padded last word
+    push rcx
+    mov  ecx, ebx
+    shl  ecx, 3
+    mov  r11d, 1
+    shl  r11, cl
+    dec  r11
+    and  rax, r11
+    pop  rcx
+    PM_WORD
+.pcz_f:
+    xor  r8, [rsi]                      ; fa = a ^ k0 ^ length
+    xor  r8, rdx
+    xor  r9, r10                        ; fb = b ^ k1
+    mov  ebx, 0
+.pcz_r:
+    PM_SCALE r8, r9, rax
+    PM_NORM r8, r9, rax, rdx
+    xor  rax, rbx
+    rol  rax, 29
+    xor  r8, rax
+    inc  ebx
+    cmp  ebx, 6
+    jb   .pcz_r
+    xor  r8, [rsi]
+    xor  r9, r10
+    mov  [rcx], r8
+    mov  [rcx + 8], r9
     pop  rbx
+    ret
+
+; .pm_seal_begin  rdi = S, rsi = K, rdx = generation
+.pm_seal_begin:
+    mov  r8, [rsi]
+    xor  r8, rdx
+    mov  r9, [rsi + 8]
+    PM_SCALE r8, r9, rax
+    mov  [rdi], r8
+    mov  [rdi + 8], r9
+    mov  rax, r8
+    xor  rax, [rsi + 8]
+    mov  [rdi + 16], rax
+    mov  rax, r9
+    xor  rax, [rsi]
+    mov  [rdi + 24], rax
+    mov  qword [rdi + 32], 0
+    ret
+
+; .pm_seal_rounds  rdi = S, rsi = K, edx = rounds     the coupled pairs
+.pm_seal_rounds:
+    push rbx
+    push r12
+    mov  r8, [rdi]
+    mov  r9, [rdi + 8]
+    mov  r10, [rdi + 16]
+    mov  r11, [rdi + 24]
+    mov  ecx, edx
+    test ecx, ecx
+    jz   .psr_d
+.psr_l:
+    PM_SCALE r8, r9, rax
+    PM_SCALE r10, r11, rax
+    PM_NORM r8, r9, rbx, rax            ; n0
+    PM_NORM r10, r11, r12, rax          ; n1
+    add  r12, [rsi]
+    rol  r12, 31
+    xor  r8, r12
+    add  rbx, [rsi + 8]
+    rol  rbx, 27
+    xor  r10, rbx
+    dec  ecx
+    jnz  .psr_l
+.psr_d:
+    mov  [rdi], r8
+    mov  [rdi + 8], r9
+    mov  [rdi + 16], r10
+    mov  [rdi + 24], r11
+    pop  r12
+    pop  rbx
+    ret
+
+; .pm_seal_strand  rdi = S, rsi = K, rdx = (d0, d1), rcx = byte length
+.pm_seal_strand:
+    mov  rax, [rdx]
+    xor  rax, rcx
+    xor  [rdi], rax
+    mov  rax, [rdx + 8]
+    xor  rax, [rdi + 32]
+    xor  [rdi + 8], rax
+    push rdi
+    mov  edx, 4
+    call .pm_seal_rounds
+    pop  rdi
+    inc  qword [rdi + 32]
+    ret
+
+; .pm_seal_end  rdi = S, rsi = K, rdx = out20     the Even-Mansour sandwich
+.pm_seal_end:
+    mov  r8, [rsi]
+    mov  r9, [rsi + 8]
+    xor  [rdi], r8
+    xor  [rdi + 8], r9
+    xor  [rdi + 16], r8
+    xor  [rdi + 24], r9
+    push rdx
+    push rdi
+    mov  edx, 8
+    call .pm_seal_rounds
+    pop  rdi
+    pop  rdx
+    mov  rax, [rdi]
+    xor  rax, [rsi]
+    mov  [rdx], rax
+    mov  rax, [rdi + 8]
+    xor  rax, [rsi + 8]
+    mov  [rdx + 8], rax
+    mov  rax, [rdi + 16]
+    xor  rax, [rsi]
+    mov  [rdx + 16], eax
     ret
 
 ; ════════════════════════════════════════════════════════════════════════════
 ; ONE SIGN PER STATEMENT
 ; ════════════════════════════════════════════════════════════════════════════
-; Every statement gets its own 32-byte sign over exactly the bytes it wrote,
+; Every statement gets its own 20-byte sign over exactly the bytes it wrote,
 ; chained to the sign before it, appended to signs.hdgl. The same steps as
 ; src/zchg_store.c ("one sign per statement"):
-;   strand pass   four lanes keyed (secret, INNER, lane), then (strand, start),
-;                 take the strand's bytes of the statement; 32 bytes out
-;   inner pass    four lanes keyed (secret, COMB, lane), then (number, k),
-;                 take the previous sign and each (strand, start, length, 32)
-;   outer pass    four lanes keyed (secret, OUTER, lane), then (number),
-;                 take the inner 32 bytes; their 32 bytes are the sign
-; A lane takes the zero-padded tail, the length and four blank words before
-; it is read (8 bytes a lane).
+;   strand chain  a pair from (k0, k1, strand), takes the 8 bytes of where
+;                 the statement's bytes start, then the bytes; finalized
+;                 with their length into (d0, d1)
+;   seal          two coupled pairs from (k0, k1, statement number) take the
+;                 previous sign and k, then each strand's (d0, d1, length,
+;                 index); the Even-Mansour sandwich; 20 bytes out
 
-; .hz_keys  rdi = H      each role's four lanes after the secret and (role, lane)
+; .hz_keys  rdi = H      (k0, k1) from the secret, and from the empty secret
 .hz_keys:
     push rbx
-    push rbp
-    push r12
     mov  rbx, rdi
-    mov  ebp, 0                         ; (role - 1) * 4 + lane
-.ky_l:
-    cmp  ebp, 12
-    jae  .ky_d
-    mov  r12, rbp
-    shl  r12, 5
-    lea  r12, [rbx + H_KEY + r12]
-    mov  rdi, r12
-    call .hz_reset
-    mov  rdi, r12
-    mov  rsi, [rbx + H_SLEN]
-    call .hz_len_in
-    mov  rdi, r12
+    lea  rdi, [rbx + H_KEY]
     mov  rsi, [rbx + H_SECRET]
     mov  rdx, [rbx + H_SLEN]
-    call .hz_absorb
-    mov  esi, ebp
-    shr  esi, 2
-    inc  esi                            ; role
-    shl  esi, 8
-    mov  eax, ebp
-    and  eax, 3                         ; lane
-    or   esi, eax
-    mov  rdi, r12
-    call .hz_len_in
-    inc  ebp
-    jmp  .ky_l
-.ky_d:
-    pop  r12
-    pop  rbp
+    call .pm_key
+    lea  rdi, [rbx + H_OPEN]
+    mov  rsi, 0
+    mov  edx, 0
+    call .pm_key
     pop  rbx
     ret
 
-; .hz_l4_ptrs  rdi = lanes (4 x 32 bytes), rsi = out ptr[4]
-.hz_l4_ptrs:
-    mov  [rsi], rdi
-    lea  rax, [rdi + 32]
-    mov  [rsi + 8], rax
-    lea  rax, [rdi + 64]
-    mov  [rsi + 16], rax
-    lea  rax, [rdi + 96]
-    mov  [rsi + 24], rax
-    ret
-
-; .hz_l4_same  rdi = lanes, rsi = p, rdx = words     the same words into all four lanes
-.hz_l4_same:
-    sub  rsp, 72                        ; lane ptr[4] +0, q[4] +32
-    mov  [rsp + 32], rsi
-    mov  [rsp + 40], rsi
-    mov  [rsp + 48], rsi
-    mov  [rsp + 56], rsi
-    mov  [rsp + 64], rdx
-    mov  rsi, rsp
-    call .hz_l4_ptrs
-    mov  rdi, rsp
-    lea  rsi, [rsp + 32]
-    mov  rdx, [rsp + 64]
-    call .hz_absorb4
-    add  rsp, 72
-    ret
-
-; .hz_l4_init  rdi = L, rsi = key lanes (128 bytes), rdx = words (u64[]), ecx = count (1 or 2)
-.hz_l4_init:
+; .hz_sstrand_begin  rdi = H, rsi = x (sstrand), edx = strand, rcx = start
+.hz_sstrand_begin:
     push rbx
+    push r12
+    push r13
     sub  rsp, 16
     mov  rbx, rdi
-    mov  rax, [rdx]
-    mov  [rsp], rax
-    mov  rax, 0
-    cmp  ecx, 2
-    jb   .li_1
-    mov  rax, [rdx + 8]
-.li_1:
-    mov  [rsp + 8], rax
-    push rcx
-    push rcx
-    mov  rdi, rbx
-    mov  edx, 128
-    call .hz_memcpy                     ; the keyed lanes
-    pop  rcx
-    pop  rcx
-    mov  dword [rbx + L_NP], 0
-    mov  qword [rbx + L_LEN], 0
-    mov  rdi, rbx
-    mov  rsi, rsp
-    lea  edx, [rcx + rcx]               ; two words a u64
-    call .hz_l4_same
+    mov  r12, rsi
+    mov  r13, rcx
+    mov  [rsp], rcx
+    mov  edx, edx
+    mov  rdi, r12
+    lea  rsi, [rbx + H_KEY]
+    call .pm_chain_init
+    mov  rdi, r12
+    lea  rsi, [rbx + H_KEY]
+    mov  rdx, rsp
+    mov  ecx, 8
+    call .pm_chain_feed
+    mov  [r12 + S_START], r13
+    mov  qword [r12 + L_LEN], 0
+    mov  byte [r12 + S_ON], 1
     add  rsp, 16
-    pop  rbx
-    ret
-
-; .hz_l4_feed  rdi = L, rsi = p, rdx = n
-.hz_l4_feed:
-    push rbx
-    push r12
-    push r13
-    mov  rbx, rdi
-    mov  r12, rsi
-    mov  r13, rdx
-    add  [rbx + L_LEN], rdx
-    cmp  dword [rbx + L_NP], 0
-    je   .lf_words
-.lf_p:
-    mov  ecx, [rbx + L_NP]
-    cmp  ecx, 4
-    jae  .lf_pf
-    test r13, r13
-    jz   .lf_ret
-    mov  al, [r12]
-    mov  [rbx + L_PART + rcx], al
-    inc  dword [rbx + L_NP]
-    inc  r12
-    dec  r13
-    jmp  .lf_p
-.lf_pf:
-    mov  rdi, rbx
-    lea  rsi, [rbx + L_PART]
-    mov  edx, 1
-    call .hz_l4_same
-    mov  dword [rbx + L_NP], 0
-.lf_words:
-    mov  rdx, r13
-    shr  rdx, 2
-    jz   .lf_tail
-    mov  rdi, rbx
-    mov  rsi, r12
-    lea  rax, [rdx*4]
-    add  r12, rax
-    and  r13, 3
-    call .hz_l4_same
-.lf_tail:
-    test r13, r13
-    jz   .lf_ret
-    mov  ecx, [rbx + L_NP]
-    mov  al, [r12]
-    mov  [rbx + L_PART + rcx], al
-    inc  dword [rbx + L_NP]
-    inc  r12
-    dec  r13
-    jmp  .lf_tail
-.lf_ret:
     pop  r13
     pop  r12
     pop  rbx
     ret
 
-; .hz_l4_final  rdi = L, rsi = out32      (L unchanged)
-.hz_l4_final:
-    push rbx
-    push r12
-    push r13
-    sub  rsp, 160                       ; lanes copy +0 (128), words +128 (32)
-    mov  rbx, rdi
-    mov  r12, rsi
-    mov  rdi, rsp
-    mov  rsi, rbx
-    mov  edx, 128
-    call .hz_memcpy
-    mov  qword [rsp + 128], 0
-    mov  qword [rsp + 136], 0
-    mov  qword [rsp + 144], 0
-    mov  qword [rsp + 152], 0
-    mov  r13d, 0                        ; o
-    mov  ecx, [rbx + L_NP]
-    test ecx, ecx
-    jz   .lz_len
-    mov  eax, [rbx + L_PART]
-    mov  edx, 1                         ; keep only the np bytes: the zero-padded tail
-    shl  ecx, 3
-    shl  rdx, cl
-    dec  rdx
-    and  rax, rdx
-    mov  [rsp + 128], eax
-    mov  r13d, 4
-.lz_len:
-    mov  rax, [rbx + L_LEN]
-    mov  [rsp + 128 + r13], rax
-    mov  rdi, rsp
-    lea  rsi, [rsp + 128]
-    lea  edx, [r13 + 24]
-    shr  edx, 2
-    call .hz_l4_same
-    mov  r13d, 0
-.lz_sq:
-    mov  rdi, r13
-    shl  rdi, 5
-    add  rdi, rsp
-    lea  rsi, [r12 + r13*8]
-    mov  edx, 8
-    call .hz_squeeze
-    inc  r13d
-    cmp  r13d, 4
-    jb   .lz_sq
-    add  rsp, 160
-    pop  r13
-    pop  r12
-    pop  rbx
-    ret
+; .hz_sstrand_feed  rdi = H, rsi = x, rdx = p, rcx = n
+.hz_sstrand_feed:
+    add  [rsi + L_LEN], rcx
+    mov  rax, rsi
+    lea  rsi, [rdi + H_KEY]
+    mov  rdi, rax
+    jmp  .pm_chain_feed
 
-; .hz_sign_of  rdi = H, rsi = prev32, rdx = record body, ecx = k, r8 = strand outputs (32 k), r9 = out32
+; .hz_sstrand_final  rdi = H, rsi = x, rdx = out (d0, d1)
+.hz_sstrand_final:
+    mov  rcx, rdx
+    mov  rdx, [rsi + L_LEN]
+    mov  rax, rsi
+    lea  rsi, [rdi + H_KEY]
+    mov  rdi, rax
+    jmp  .pm_chain_final
+
+; .hz_sign_of  rdi = H, rsi = prev20, rdx = record body, ecx = k, r8 = strands' (d0, d1) (16 k), r9 = out20
 .hz_sign_of:
     push rbx
     push rbp
@@ -688,83 +521,55 @@ section .text
     push r13
     push r14
     push r15
-    sub  rsp, 216                       ; L +0 (160), w +160 (16), inner +176 (32), out +208
+    sub  rsp, 56                        ; S +0 (40)
     mov  rbx, rdi
     mov  r12, rsi
     mov  r13, rdx
     mov  r14d, ecx
     mov  r15, r8
-    mov  [rsp + 208], r9
-    mov  rax, [r13]
-    mov  [rsp + 160], rax               ; the statement number
-    mov  [rsp + 168], r14               ; k
+    mov  rbp, r9
     mov  rdi, rsp
-    lea  rsi, [rbx + H_KEY + 128]       ; COMB
-    lea  rdx, [rsp + 160]
-    mov  ecx, 2
-    call .hz_l4_init
+    lea  rsi, [rbx + H_KEY]
+    mov  rdx, [r13]                     ; the statement number
+    call .pm_seal_begin
+    mov  rax, [r12]                     ; the sign before it, and k
+    xor  [rsp], rax
+    mov  rax, [r12 + 8]
+    xor  [rsp + 8], rax
+    mov  eax, [r12 + 16]
+    mov  rcx, r14
+    shl  rcx, 32
+    or   rax, rcx
+    xor  [rsp + 24], rax
     mov  rdi, rsp
-    mov  rsi, r12
-    mov  edx, 32
-    call .hz_l4_feed
-    mov  ebp, 0
+    lea  rsi, [rbx + H_KEY]
+    mov  edx, 4
+    call .pm_seal_rounds
+    mov  r12d, 0
 .so_e:
-    cmp  ebp, r14d
-    jae  .so_in
+    cmp  r12d, r14d
+    jae  .so_end
     mov  rdi, rsp
-    imul rsi, rbp, 20
-    lea  rsi, [r13 + 12 + rsi]          ; strand, start, length
-    mov  edx, 20
-    call .hz_l4_feed
-    mov  rdi, rsp
-    mov  rsi, rbp
-    shl  rsi, 5
-    add  rsi, r15
-    mov  edx, 32
-    call .hz_l4_feed
-    inc  ebp
+    lea  rsi, [rbx + H_KEY]
+    mov  rdx, r12
+    shl  rdx, 4
+    add  rdx, r15
+    imul rcx, r12, 20
+    mov  rcx, [r13 + rcx + 24]          ; entry length
+    call .pm_seal_strand
+    inc  r12d
     jmp  .so_e
-.so_in:
+.so_end:
     mov  rdi, rsp
-    lea  rsi, [rsp + 176]
-    call .hz_l4_final
-    mov  rdi, rsp
-    lea  rsi, [rbx + H_KEY + 256]       ; OUTER
-    lea  rdx, [rsp + 160]
-    mov  ecx, 1
-    call .hz_l4_init
-    mov  rdi, rsp
-    lea  rsi, [rsp + 176]
-    mov  edx, 32
-    call .hz_l4_feed
-    mov  rdi, rsp
-    mov  rsi, [rsp + 208]
-    call .hz_l4_final
-    add  rsp, 216
+    lea  rsi, [rbx + H_KEY]
+    mov  rdx, rbp
+    call .pm_seal_end
+    add  rsp, 56
     pop  r15
     pop  r14
     pop  r13
     pop  r12
     pop  rbp
-    pop  rbx
-    ret
-
-; .hz_sstrand_begin  rdi = H, rsi = x (sstrand), edx = strand, rcx = start
-.hz_sstrand_begin:
-    push rbx
-    sub  rsp, 16
-    mov  rbx, rsi
-    mov  eax, edx
-    mov  [rsp], rax
-    mov  [rsp + 8], rcx
-    mov  [rbx + S_START], rcx
-    mov  byte [rbx + S_ON], 1
-    lea  rsi, [rdi + H_KEY]             ; INNER
-    mov  rdi, rbx
-    mov  rdx, rsp
-    mov  ecx, 2
-    call .hz_l4_init
-    add  rsp, 16
     pop  rbx
     ret
 
@@ -795,10 +600,11 @@ section .text
     mov  rcx, [rbx + H_VLEN + r12*8]
     call .hz_sstrand_begin
 .gt_f:
-    mov  rdi, r15
-    mov  rsi, r13
-    mov  rdx, r14
-    call .hz_l4_feed
+    mov  rdi, rbx
+    mov  rsi, r15
+    mov  rdx, r13
+    mov  rcx, r14
+    call .hz_sstrand_feed
     add  [rbx + H_VLEN + r12*8], r14
     mov  byte [rbx + H_DIRTY], 1
 .gt_r:
@@ -810,35 +616,59 @@ section .text
     ret
 
 ; .hz_slot_whole  rdi = record, rsi = its size, rdx = out8
-;   an unkeyed mix of the record's other bytes: it tells a record torn by a
-;   crash (the last one, cut off) from a whole one that does not match
+;   the same mix under the empty secret over the record's other bytes: it
+;   tells a record torn by a crash (the last one, cut off) from a whole one
+;   that does not match
 .hz_slot_whole:
     push rbx
     push r12
     push r13
-    sub  rsp, 32
+    sub  rsp, 144                       ; K +0, chain +16, S +64, d +104, out +120
     mov  rbx, rdi
     mov  r12, rsi
     mov  r13, rdx
     mov  rdi, rsp
-    call .hz_reset
-    mov  rdi, rsp
-    mov  rsi, rbx
+    mov  rsi, 0
+    mov  edx, 0
+    call .pm_key
+    lea  rdi, [rsp + 16]
+    mov  rsi, rsp
+    mov  edx, 0
+    call .pm_chain_init
+    lea  rdi, [rsp + 16]
+    mov  rsi, rsp
+    mov  rdx, rbx
+    lea  rcx, [r12 - 8]
+    call .pm_chain_feed
+    lea  rdi, [rsp + 16]
+    mov  rsi, rsp
     lea  rdx, [r12 - 8]
-    call .hz_absorb
-    mov  rdi, rsp
-    mov  rsi, r13
-    mov  edx, 8
-    call .hz_squeeze
-    add  rsp, 32
+    lea  rcx, [rsp + 104]
+    call .pm_chain_final
+    lea  rdi, [rsp + 64]
+    mov  rsi, rsp
+    mov  edx, 0
+    call .pm_seal_begin
+    lea  rdi, [rsp + 64]
+    mov  rsi, rsp
+    lea  rdx, [rsp + 104]
+    lea  rcx, [r12 - 8]
+    call .pm_seal_strand
+    lea  rdi, [rsp + 64]
+    mov  rsi, rsp
+    lea  rdx, [rsp + 120]
+    call .pm_seal_end
+    mov  rax, [rsp + 120]
+    mov  [r13], rax
+    add  rsp, 144
     pop  r13
     pop  r12
     pop  rbx
     ret
 
-; record: number 8 | k 4 | k x (strand 4, start 8, length 8) | sign 32 | whole 8
-%define SW_REC   0                      ; up to 12 + 20*64 + 40 = 1332
-%define SW_SD    1344                   ; 32 * 64
+; record: number 8 | k 4 | k x (strand 4, start 8, length 8) | sign 20 | whole 8
+%define SW_REC   0                      ; up to 12 + 20*64 + 28 = 1320
+%define SW_SD    1344                   ; 16 * 64
 %define SW_FRAME 3400
 ; .hz_seal_write  rdi = H -> eax 0 / -1    the statement's sign, appended
 .hz_seal_write:
@@ -877,11 +707,12 @@ section .text
     mov  [rbp + 4], rax
     mov  rax, [r15 + L_LEN]
     mov  [rbp + 12], rax
-    mov  rdi, r15
-    mov  rsi, r13
-    shl  rsi, 5
-    lea  rsi, [rsp + SW_SD + rsi]
-    call .hz_l4_final
+    mov  rdi, rbx
+    mov  rsi, r15
+    mov  rdx, r13
+    shl  rdx, 4
+    lea  rdx, [rsp + SW_SD + rdx]
+    call .hz_sstrand_final
     mov  byte [r15 + S_ON], 0
     inc  r13d
 .sw_n:
@@ -893,13 +724,13 @@ section .text
     jz   .sw_ret
     mov  [rsp + SW_REC + 8], r13d
     imul r14, r13, 20
-    add  r14, 52                        ; record size
+    add  r14, 40                        ; record size
     mov  rdi, rbx
     lea  rsi, [rbx + H_PREV]
     lea  rdx, [rsp + SW_REC]
     mov  ecx, r13d
     lea  r8, [rsp + SW_SD]
-    lea  r9, [rsp + SW_REC + r14 - 40]
+    lea  r9, [rsp + SW_REC + r14 - 28]
     call .hz_sign_of
     lea  rdi, [rsp + SW_REC]
     mov  rsi, r14
@@ -915,8 +746,8 @@ section .text
     add  [rbx + H_FLEN], r14
     inc  qword [rbx + H_STMT]
     lea  rdi, [rbx + H_PREV]
-    lea  rsi, [rsp + SW_REC + r14 - 40]
-    mov  edx, 32
+    lea  rsi, [rsp + SW_REC + r14 - 28]
+    mov  edx, 20
     call .hz_memcpy
     mov  eax, 0
     jmp  .sw_ret
@@ -936,8 +767,8 @@ section .text
 ;   every whole record against the strands: H_VLEN = the signed lengths,
 ;   H_STMT/H_PREV the last record, H_FLEN the bytes of the log in use (a torn
 ;   last record left out)
-%define SC_SD    0                      ; 32 * 64
-%define SC_X     2048                   ; sstrand (160)
+%define SC_SD    0                      ; 16 * 64
+%define SC_X     2048                   ; sstrand (SS_SIZE)
 %define SC_SIGN  2208
 %define SC_W     2240
 %define SC_F     2248
@@ -970,7 +801,7 @@ section .text
     mov  rax, [.hz_magic]
     cmp  [r12], rax
     jne  .gk_ret
-    cmp  dword [r12 + 8], 1
+    cmp  dword [r12 + 8], 2
     jne  .gk_ret
     mov  eax, [rbx + H_N]
     cmp  [r12 + 12], eax
@@ -991,7 +822,7 @@ section .text
     ja   .gk_zero
     mov  [rsp + SC_K], rcx
     imul rdx, rcx, 20
-    add  rdx, 52
+    add  rdx, 40
     mov  [rsp + SC_SZ], rdx
     cmp  rax, rdx
     jb   .gk_end                        ; torn
@@ -1049,14 +880,17 @@ section .text
     mov  rax, [rsp + SC_BUFS]
     mov  rsi, [rax + r15*8]
     add  rsi, [r14 + 4]
-    lea  rdi, [rsp + SC_X]
-    mov  rdx, [r14 + 12]
-    call .hz_l4_feed
-    lea  rdi, [rsp + SC_X]
-    mov  rsi, rbp
-    shl  rsi, 5
-    lea  rsi, [rsp + SC_SD + rsi]
-    call .hz_l4_final
+    mov  rdx, rsi
+    mov  rdi, rbx
+    lea  rsi, [rsp + SC_X]
+    mov  rcx, [r14 + 12]
+    call .hz_sstrand_feed
+    mov  rdi, rbx
+    lea  rsi, [rsp + SC_X]
+    mov  rdx, rbp
+    shl  rdx, 4
+    lea  rdx, [rsp + SC_SD + rdx]
+    call .hz_sstrand_final
     inc  ebp
     jmp  .gk_e
 .gk_sign:
@@ -1069,7 +903,7 @@ section .text
     call .hz_sign_of
     mov  rdx, [rsp + SC_SZ]
     lea  rsi, [r12 + r13]
-    lea  rsi, [rsi + rdx - 40]          ; the stored sign
+    lea  rsi, [rsi + rdx - 28]          ; the stored sign
     mov  ecx, 0
     mov  edx, 0
 .gk_cmp:
@@ -1077,7 +911,7 @@ section .text
     xor  al, [rsi + rcx]
     or   dl, al
     inc  ecx
-    cmp  ecx, 32
+    cmp  ecx, 20
     jb   .gk_cmp
     test dl, dl
     jnz  .gk_no
@@ -1098,7 +932,7 @@ section .text
     inc  qword [rbx + H_STMT]
     lea  rdi, [rbx + H_PREV]
     lea  rsi, [rsp + SC_SIGN]
-    mov  edx, 32
+    mov  edx, 20
     call .hz_memcpy
     mov  rax, [rsp + SC_SZ]
     add  [rsp + SC_OFF], rax
@@ -2002,7 +1836,7 @@ section .text
     cmp  ecx, [rbx + H_N]
     ja   .bt_strands
     imul r14, rcx, 20
-    add  r14, 52
+    add  r14, 40
     cmp  rax, r14
     jb   .bt_strands
     mov  ebp, 0
@@ -2095,7 +1929,7 @@ section .text
     jae  .bt_cut
     mov  rax, [.hz_magic]
     mov  [rsp + BT_HDR], rax
-    mov  dword [rsp + BT_HDR + 8], 1
+    mov  dword [rsp + BT_HDR + 8], 2
     mov  eax, [rbx + H_N]
     mov  [rsp + BT_HDR + 12], eax
     mov  rdi, rbx

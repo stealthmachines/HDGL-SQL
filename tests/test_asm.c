@@ -279,6 +279,33 @@ int main(int argc, char **argv) {
         fprintf(stderr, "bit flips: %d tried, %d refused, %d cut whole statements, C and asm %s\n", tried, refused, rolled, agree ? "agree on every one" : "DISAGREE");
         CHECK(agree, "asm and C agree on every flipped bit");
     }
+    /* secrets of every length from 1 to 41 bytes (whole 8-byte words, a
+     * partial last word, several words): the same files, each opens the other */
+    for (size_t sl = 1; sl <= 41; sl++) {
+        char sec[48]; for (size_t i = 0; i < sl; i++) sec[i] = (char)('a' + (i * 7 + sl) % 26);
+        wipe(DC); wipe(DA);
+        zchg_store_t c; void *x;
+        CHECK(zchg_store_open_ex(&c, DC, sec, sl, 8, 0, 0, 1) == 0, "C open (secret %zu)", sl);
+        x = hz_open(DA, sec, sl, 8);
+        for (int i = 0; i < 40; i++) {
+            char k[32], v[96]; snprintf(k, sizeof k, "s/%d", i); int vl = snprintf(v, sizeof v, "{\"i\":%d,\"t\":\"%.*s\"}", i, i % 37, "abcdefghijklmnopqrstuvwxyz0123456789");
+            if (i % 5 == 0) { zchg_store_batch_begin(&c); hz_begin(x); }
+            zchg_store_put(&c, k, "s", NULL, v, (size_t)vl); hz_put(x, k, "s", NULL, v, (size_t)vl);
+            if (i % 5 == 4) { zchg_store_batch_end(&c); hz_end(x); }
+        }
+        zchg_store_close(&c); hz_close(x);
+        CHECK(same_dirs(DC, DA), "secret of %zu bytes: files differ", sl);
+        CHECK(zchg_store_open_ex(&c, DA, sec, sl, 8, 0, 0, 1) == 0 && zchg_store_seal_state(&c) == 1, "secret %zu: C opens asm db", sl);
+        zchg_store_close(&c);
+        x = hz_open(DC, sec, sl, 8);
+        CHECK(x && hz_state(x) == 1 && hz_live(x) == 40, "secret %zu: asm opens C db", sl);
+        hz_close(x);
+        sec[sl - 1] ^= 1;
+        x = hz_open(DC, sec, sl, 8);
+        CHECK(x && hz_state(x) == -1, "secret %zu: one bit off refused", sl);
+        hz_close(x);
+    }
+    fprintf(stderr, "secrets of 1..41 bytes: C and asm files identical, each opens the other\n");
     wipe(DC); wipe(DA);
     printf("%d asm checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;

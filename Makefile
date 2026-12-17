@@ -15,15 +15,13 @@ SRCDIR    = src
 INCDIR    = include
 OBJDIR    = obj
 
-SOURCES   = $(SRCDIR)/hdgl_substrate.c \
-            $(SRCDIR)/hdgl_phimix.c \
+SOURCES   = $(SRCDIR)/hdgl_phimix.c \
             $(SRCDIR)/zchg_frame.c \
             $(SRCDIR)/zchg_lattice.c \
             $(SRCDIR)/zchg_store.c \
             $(SRCDIR)/hdgl_sql.c
 
 HEADERS   = $(INCDIR)/zchg_core.h \
-            $(INCDIR)/hdgl_substrate.h \
             $(INCDIR)/hdgl_phimix.h \
             $(INCDIR)/hdgl_sql.h \
             $(INCDIR)/zchg_lattice.h \
