@@ -7,12 +7,16 @@
 /* (a*phi + b) * phi = (a + b)*phi + a */
 #define SCALE_PHI(a, b) do { uint64_t na_ = (a) + (b); (b) = (a); (a) = na_; } while (0)
 
-/* N(a*phi + b) = b^2 + a*b - a^2 = b*(a + b) - a*a, mod 2^64 */
-static inline uint64_t norm_phi(uint64_t a, uint64_t b) { return b * (a + b) - a * a; }
+/* FOLD: the ladder's nonlinear turn, multiply-free. Add and xor do not
+ * commute (the carries), and the rotations, all Fibonacci numbers, bring
+ * the high bits back down. Without it the ladder alone is linear: an edit
+ * of +d, -d, -d to three words in a row leaves the pair unchanged, a forgery
+ * without the key. */
+#define FOLD(a, b, k) do { (b) ^= ROTL64(a, 21); (a) += ROTL64(b, 13) + (k); \
+    (b) ^= ROTL64(a, 34); (a) += (b); } while (0)
 
 /* one 4-byte word into a strand's pair */
-#define PM_WORD(a, b, k1, w) do { (a) ^= (uint64_t)(w); SCALE_PHI(a, b); \
-    uint64_t n_ = norm_phi(a, b) + (k1); (b) ^= ROTL64(n_, 31); } while (0)
+#define PM_WORD(a, b, k1, w) do { (a) ^= (uint64_t)(w); SCALE_PHI(a, b); FOLD(a, b, k1); } while (0)
 
 static inline uint64_t ld64(const uint8_t *p) {
     uint64_t v = 0;
@@ -40,14 +44,12 @@ void hdgl_phimix_key(hdgl_phimix_key_t *K, const void *secret, size_t secret_len
         }
         k0 ^= w;
         SCALE_PHI(k0, k1);
-        uint64_t n = norm_phi(k0, k1);
-        k0 ^= ROTL64(n, 31);
+        FOLD(k0, k1, 0);
         SCALE_PHI(k0, k1);
     }
     for (int r = 0; r < 8; r++) {
         SCALE_PHI(k0, k1);
-        uint64_t n = norm_phi(k0, k1);
-        k0 ^= ROTL64(n, 29);
+        FOLD(k0, k1, (uint64_t)r);
     }
     K->k0 = k0; K->k1 = k1;
 }
@@ -56,8 +58,7 @@ void hdgl_phimix_chain_init(hdgl_phimix_chain_t *c, const hdgl_phimix_key_t *K, 
     uint64_t a = K->k0 ^ strand_id, b = K->k1 + strand_id;
     for (int r = 0; r < 4; r++) {
         SCALE_PHI(a, b);
-        uint64_t n = norm_phi(a, b);
-        a ^= ROTL64(n, 31);
+        FOLD(a, b, K->k0);
     }
     c->a = a; c->b = b; c->np = 0;
 }
@@ -88,8 +89,7 @@ void hdgl_phimix_chain_final(const hdgl_phimix_chain_t *c, const hdgl_phimix_key
     uint64_t fa = a ^ K->k0 ^ byte_len, fb = b ^ K->k1;
     for (int r = 0; r < 6; r++) {
         SCALE_PHI(fa, fb);
-        uint64_t n = norm_phi(fa, fb) ^ (uint64_t)r;
-        fa ^= ROTL64(n, 29);
+        FOLD(fa, fb, (uint64_t)r);
     }
     d[0] = fa ^ K->k0;
     d[1] = fb ^ K->k1;
@@ -107,10 +107,8 @@ void hdgl_phimix_seal_rounds(hdgl_phimix_seal_t *S, const hdgl_phimix_key_t *K, 
     for (int r = 0; r < rounds; r++) {
         SCALE_PHI(s0, s1);
         SCALE_PHI(s2, s3);
-        uint64_t n0 = norm_phi(s0, s1), n1 = norm_phi(s2, s3);
-        uint64_t x0 = n1 + K->k0, x2 = n0 + K->k1;
-        s0 ^= ROTL64(x0, 31);
-        s2 ^= ROTL64(x2, 27);
+        FOLD(s0, s3, K->k0);                            /* the pairs cross */
+        FOLD(s2, s1, K->k1);
     }
     S->s0 = s0; S->s1 = s1; S->s2 = s2; S->s3 = s3;
 }

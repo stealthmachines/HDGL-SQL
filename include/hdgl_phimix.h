@@ -1,16 +1,17 @@
 /*
- * hdgl_phimix.h - the keyed mix, pure Z[phi] / 2^64 (One Glyph ring operators only)
+ * hdgl_phimix.h - the keyed mix: the Z[phi] ladder mod 2^64, multiply-free
  *
  * The state is a pair (a, b) standing for a*phi + b in Z[phi], every word
- * wrapping mod 2^64. phi is never written down: it is the rule phi^2 = phi + 1,
- * which gives the two operators, and nothing else is used:
+ * wrapping mod 2^64. phi is carried, never computed: the rule phi^2 = phi + 1
+ * gives the step, and there is no multiply anywhere (add, xor, rotate):
  *
  *   SCALE_PHI  (a, b) -> (a + b, a)           (a*phi + b) * phi, pure addition
- *   NORM       N(a, b) = b*b + a*b - a*a      the ring's own norm, mod 2^64
+ *   FOLD       b ^= ROTL(a,21); a += ROTL(b,13) + k; b ^= ROTL(a,34); a += b
+ *              the nonlinear turn (carries against xor), rotations Fibonacci
  *
- * plus ROTL (the rotations bring the high bits of each product back down) and
- * xor with the key pair (k0, k1). No prime, no tower, no literal constants:
- * the key schedule starts at the unit (1, 0) and takes 64 SCALE_PHI steps.
+ * and the key pair (k0, k1). No prime, no tower, no multiply, no literal
+ * constants: the key schedule starts at the unit (1, 0) and takes 64
+ * SCALE_PHI steps.
  *
  *   key        (k0, k1) from the secret
  *   chain      one running pair per strand: init from (k0, k1, strand), one
@@ -19,8 +20,8 @@
  *   seal       two coupled pairs take each strand's (d0, d1, length, index),
  *              then an Even-Mansour key sandwich; 20 bytes out
  *
- * Plainly: a digital checksum keyed by a shared secret, built from the ring's
- * operators. It has had no outside cryptanalysis.
+ * Plainly: a digital checksum keyed by a shared secret, built from the ladder
+ * and add-rotate-xor. It has had no outside cryptanalysis.
  */
 #ifndef HDGL_PHIMIX_H
 #define HDGL_PHIMIX_H

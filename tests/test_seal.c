@@ -289,6 +289,23 @@ int main(void) {
     zchg_store_close(&st);
     wipe(DIR_);
 
+    /* the ladder alone is linear: +d, -d, -d on three words in a row would
+     * leave its pair unchanged. The fold must catch every such keyless edit. */
+    {
+        int same = 0;
+        for (int t = 0; t < 200000; t++) {
+            uint8_t m[32], m2[32], o[20], o2[20]; uint32_t w, d = 1 + (uint32_t)(t % 4096);
+            for (int i = 0; i < 32; i++) m[i] = (uint8_t)(t * 7 + i * 13);
+            memcpy(m2, m, 32);
+            memcpy(&w, m2 + 12, 4); w += d; memcpy(m2 + 12, &w, 4);
+            memcpy(&w, m2 + 16, 4); w -= d; memcpy(m2 + 16, &w, 4);
+            memcpy(&w, m2 + 20, 4); w -= d; memcpy(m2 + 20, &w, 4);
+            zchg_sign_statement(SEC, strlen(SEC), m, 32, o); zchg_sign_statement(SEC, strlen(SEC), m2, 32, o2);
+            if (!memcmp(o, o2, 20)) same++;
+        }
+        CHECK(same == 0, "keyless +d,-d,-d word edits: every one changes the sign");
+        fprintf(stderr, "keyless +d,-d,-d edits: 200000 tried, %d kept the sign\n", same);
+    }
     printf("%d seal checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

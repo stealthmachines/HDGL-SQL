@@ -6,7 +6,7 @@ It stores signed binary frames in append-only strand files, with deterministic k
 
 **v0.3 adds:** a SQL front end and a `sqlite3`-style shell on top of the strand store, and drops OpenSSL. Tables, rows, primary keys, joins, `WHERE` / `GROUP BY` / `ORDER BY`, `UPDATE`, `DELETE`, plus things the strand store gives for free: every past version of every row (`HISTORY`), lattice-parent joins, and per-row phi address / strand / authority columns. Pure C, no third-party code in the library.
 
-**One sign per statement (v0.3):** frames no longer carry a signature each. Every statement gets one 20-byte sign over exactly the bytes it wrote, chained to the sign of the statement before it, appended to `signs.hdgl`. It is built only from the pure ℤ[φ] ring operators (`SCALE_PHI` and the norm, mod 2⁶⁴); there is no prime modulus and no third-party algorithm anywhere. One altered byte anywhere, a reordered or dropped statement, or a wrong secret, and nothing loads. See [One sign per statement](#one-sign-per-statement).
+**One sign per statement (v0.3):** frames no longer carry a signature each. Every statement gets one 20-byte sign over exactly the bytes it wrote, chained to the sign of the statement before it, appended to `signs.hdgl`. It is built only from the ℤ[φ] ladder mod 2⁶⁴ (`SCALE_PHI`) and an add-rotate-xor fold: no multiply, no prime modulus, no third-party algorithm anywhere. One altered byte anywhere, a reordered or dropped statement, or a wrong secret, and nothing loads. See [One sign per statement](#one-sign-per-statement).
 
 **Hand-written asm (v0.3):** the store core and a SQL subset also exist as one hand-written x86-64 NASM file, built two ways: hosted on Linux (no libc), where it writes byte-for-byte the same files as the C build, and bare metal inside [hdgl_router64](https://github.com/stealthmachines/hdgl_router64), where the database lives in disk sectors and is reached from the router's serial shell. See [asm](#hand-written-asm-hosted-and-bare-metal).
 
@@ -149,35 +149,37 @@ Subqueries, `UNION`, views, triggers, secondary indexes, `UNIQUE`/`CHECK` constr
 
 Every statement is signed on its own, over exactly the bytes it wrote, and the signs are chained. It replaces the earlier one seal for the whole database.
 
-- **The mix** (`include/hdgl_phimix.h`). A pair `(a, b)` stands for `a·φ + b` in ℤ[φ], every word wrapping mod 2⁶⁴. φ is never written down: the rule φ² = φ + 1 gives the two operators, `SCALE_PHI (a, b) → (a + b, a)` and the ring's norm `N(a, b) = b² + ab − a²`. With them only `ROTL` and xor with the key pair `(k0, k1)`. No prime, no tower, no literal constants: the key schedule starts at the unit `(1, 0)` and takes 64 `SCALE_PHI` steps, then the secret in 8-byte words, then 8 finishing rounds.
+- **The mix** (`include/hdgl_phimix.h`). A pair `(a, b)` stands for `a·φ + b` in ℤ[φ], every word wrapping mod 2⁶⁴. φ is carried, never computed: the rule φ² = φ + 1 gives the step `SCALE_PHI (a, b) → (a + b, a)`, add only ([Symbolic-Machine](https://github.com/stealthmachines/Symbolic-Machine)). The ladder alone is linear, so an edit of +d, −d, −d to three words in a row would leave the pair unchanged: a forgery without the key. The nonlinear turn is `FOLD`: `b ^= ROTL(a, 21); a += ROTL(b, 13) + k; b ^= ROTL(a, 34); a += b` (add and xor do not commute; the rotations are Fibonacci numbers and bring high bits back down). No multiply, no prime, no tower, no literal constants: the key pair `(k0, k1)` starts at the unit `(1, 0)`, takes 64 `SCALE_PHI` steps, then the secret in 8-byte words, then 8 finishing rounds.
 - **Per statement.**
-  - *strand chain:* for each strand the statement wrote, a pair started from `(k0 ^ strand, k1 + strand)` (4 rounds) takes the 8 bytes of where its bytes start, then the bytes as they are written, one step per 4-byte word (`a ^= w; SCALE_PHI; b ^= ROTL(N + k1, 31)`), and is finalized with their length into a 128-bit `(d0, d1)`. Never stored.
-  - *seal:* two coupled pairs started from `(k0 ^ statement number, k1)` take the previous statement's sign and the strand count (4 rounds), then each strand's `(d0, d1, length, index)` (4 rounds each), then the Even-Mansour key sandwich (xor keys, 8 rounds, xor keys). `s0`, `s1` and the low half of `s2`, 20 bytes, are the sign.
+  - *strand chain:* for each strand the statement wrote, a pair started from `(k0 ^ strand, k1 + strand)` (4 rounds) takes the 8 bytes of where its bytes start, then the bytes as they are written, one step per 4-byte word (`a ^= w; SCALE_PHI; FOLD(a, b, k1)`), and is finalized with their length into a 128-bit `(d0, d1)`. Never stored.
+  - *seal:* two coupled pairs started from `(k0 ^ statement number, k1)` take the previous statement's sign and the strand count (4 rounds), then each strand's `(d0, d1, length, index)` (4 rounds each, each round one `SCALE_PHI` per pair and two `FOLD`s that cross the pairs), then the Even-Mansour key sandwich (xor keys, 8 rounds, xor keys). `s0`, `s1` and the low half of `s2`, 20 bytes, are the sign.
   The key pair is made once per store.
-- **`signs.hdgl`.** A 16-byte header (`HDGLSIGN`, version 2, strand count), then one record per statement: number, how many strands, each strand's (number, start, length), the 20-byte sign, and an 8-byte check of the record's own bytes (the same mix under the empty secret). The file is only appended to.
+- **`signs.hdgl`.** A 16-byte header (`HDGLSIGN`, version 3, strand count), then one record per statement: number, how many strands, each strand's (number, start, length), the 20-byte sign, and an 8-byte check of the record's own bytes (the same mix under the empty secret). The file is only appended to.
 - **On open.** Every record is checked in order: numbers must run 1, 2, 3…; each strand's bytes must start exactly where the last signed statement left that strand; the sign must match (compared in constant time). Then each strand is cut to its signed length: bytes past it are an unfinished statement. If anything does not match (a wrong secret, one altered byte in a strand or in the log, records reordered, dropped or repeated, the log deleted), **nothing loads and writes are refused**; nothing is cut.
 - **Crashes.** A crash before a statement's record is written loses that statement. A record torn by a crash (only the last one, told apart by its own check) is cut off with its statement. A crash in the very first statement of a new store leaves new frames and an empty log: they are cut off.
-- **Older stores.** A store whose frames carry their own signature (a v0.2 store carried over with `hdgl_resign`) is checked frame by frame once, then signed as statement 1. Stores from earlier v0.3 test builds (one seal, or version-1 signs) are refused. Without a secret there are no signs and no check (the shell says so).
+- **Older stores.** A store whose frames carry their own signature (a v0.2 store carried over with `hdgl_resign`) is checked frame by frame once, then signed as statement 1. Stores from earlier v0.3 test builds (one seal, or version-1/2 signs) are refused. Without a secret there are no signs and no check (the shell says so).
 
 ### Speed and statistics
 
 `make bench-sign` measures the store's own sign code (`zchg_sign_with`). One core (`taskset -c 2`), Xeon @ 2.1 GHz VM, key pair made once per store:
 
-| One statement of | signs/s | | before (the 2⁶¹ − 1 tower) |
-|------|------|------|------|
-| 64 B | 8.0 M | 515 MB/s | 1.0–1.3 M |
-| 256 B | 3.8 M | 977 MB/s | 0.7–0.9 M |
-| 4 KiB | 339 k | 1.39 GB/s | 360–500 MB/s |
-| 1 MiB | 1.4 k | 1.46 GB/s | 360–500 MB/s |
+| One statement of | multiply-free (now) | | with the norm's multiply | the 2⁶¹ − 1 tower |
+|------|------|------|------|------|
+| 64 B | 7.6 M/s | 484 MB/s | 7.9 M/s | 1.0–1.3 M/s |
+| 256 B | 3.8 M/s | 966 MB/s | 3.8 M/s | 0.7–0.9 M/s |
+| 4 KiB | 338 k/s | 1.38 GB/s | 338 k/s | 360–500 MB/s |
+| 1 MiB | 1.3 k/s | 1.36 GB/s | 1.36 k/s | 360–500 MB/s |
 
-Statistics: one input bit flipped changes 0.5001 of the 160 output bits on average; one key bit flipped, 0.4999; the worst of the 160 output bits over 100,000 messages is 0.0045 from one half, at the noise level of the sample.
+On this Xeon a 64-bit multiply takes 3 cycles, so dropping it is level (within 4 %). The gain is on cores where multiply is slow or missing; that was not measured here.
 
-In the store, signing costs about 28 % of the statements per second when each statement is 10 small inserts and no `fsync` (the tower sign cost about 40 %); most of that is the extra `pwrite` of the record. Against SQLite the SQL numbers below are with signs on.
+Statistics: one input bit flipped changes 0.5001 of the 160 output bits on average; one key bit flipped, 0.4996; the worst of the 160 output bits over 100,000 messages is 0.0043 from one half, at the noise level of the sample. `make test-seal` also tries 200,000 keyless +d, −d, −d word edits: every one changes the sign.
+
+In the store, signing costs 11–25 % of the statements per second (noisy run to run) when each statement is 10 small inserts and no `fsync` (the tower sign cost about 40 %); most of that is the extra `pwrite` of the record. Against SQLite the SQL numbers below are with signs on.
 
 **Plainly, on security.**
 
-- The sign is a keyed checksum from the ring's operators. It has had no outside cryptanalysis; the tests here (every single-bit flip of a store refused, reorder/drop/duplicate refused, wrong secret refused, bit statistics as above) show it behaves, they do not prove it is strong.
-- Mod 2⁶⁴, the low bits of a product depend only on the low bits of its inputs; the rotations are what carry the high bits back down. That is the first place an attacker would look.
+- The sign is a keyed checksum from the ladder and add-rotate-xor. It has had no outside cryptanalysis; the tests here (every single-bit flip of a store refused, reorder/drop/duplicate refused, wrong secret refused, bit statistics as above) show it behaves, they do not prove it is strong.
+- All nonlinearity comes from `FOLD` (carries against xor). Additions carry only upward; the rotations are what carry high bits back down. That is the first place an attacker would look. The [conscious](https://github.com/stealthmachines/conscious) threat model's point applies here: a step that is affine can be solved as a linear system from chosen inputs, which is exactly the +d, −d, −d forgery the ladder alone allows.
 - Each strand chain holds 128 bits of state; the sign is 160 bits.
 - Cutting whole statements off the end of the log and the strands (a rollback to an earlier state) is not detected; any chained signature kept inside the store has the same limit. Only something kept outside the store (the last statement number or sign) catches that.
 - Anyone with the secret can write valid signs.
@@ -206,7 +208,7 @@ make test-sql      # SQL layer tests (96 checks)
 make sqlite3       # sqlite3/libsqlite3.so.0 + libhdgl_sqlite3.a: the sqlite3 C API on HDGL-SQL
 make test-sqlite3-py # Python's sqlite3 module on SQLite and on HDGL-SQL: same output
 make test-sqlite3-c  # a sqlite3 C API program on SQLite and on HDGL-SQL: same output
-make test-seal     # signs: every bit flipped, reorder/drop/duplicate, wrong secret, crashes, older stores (43 checks)
+make test-seal     # signs: every bit flipped, reorder/drop/duplicate, wrong secret, crashes, keyless edits (44 checks)
 make bench-sign    # one sign per statement: speed, bit statistics, cost in the store
 make asm           # obj/hdgl_store_asm.o, the hand-written store + SQL subset (needs nasm)
 make test-asm      # asm store vs C store: byte-identical files, cross-open, tamper, crash
@@ -320,7 +322,7 @@ Source files:
 - `include/zchg_core.h` — frame protocol, frame header struct, signing declarations
 - `include/zchg_lattice.h` — phi-spiral routing and EMA API declarations
 - `include/zchg_store.h` — full store API, record types, strand signal types
-- `include/hdgl_phimix.h`, `src/hdgl_phimix.c` — the keyed ℤ[φ] mix (`SCALE_PHI` + norm, mod 2⁶⁴): signs statements, and frames for `hdgl_resign`
+- `include/hdgl_phimix.h`, `src/hdgl_phimix.c` — the keyed ℤ[φ] mix (`SCALE_PHI` + `FOLD`, mod 2⁶⁴, no multiply): signs statements, and frames for `hdgl_resign`
 - `src/zchg_frame.c` — frame serialization, sign/verify
 - `src/zchg_lattice.c` — phi-tau hash, strand routing, EMA, provisioner pipeline
 - `src/zchg_store.c` — strand files, append-only write path, boot-scan, in-memory lattice index, per-table row lists

@@ -70,8 +70,8 @@ typedef struct __attribute__((packed)) {
 /* ---- one sign per statement ------------------------------------------------
  * Every statement gets its own sign: 20 bytes over exactly the bytes it wrote,
  * chained to the sign of the statement before it, kept in signs.hdgl (append
- * only). Built from the pure Z[phi] / 2^64 mix alone (hdgl_phimix.h: SCALE_PHI,
- * NORM, ROTL, xor with the key pair):
+ * only). Built from the Z[phi] ladder mod 2^64 alone, no multiply (hdgl_phimix.h:
+ * SCALE_PHI, FOLD = add-rotate-xor, the key pair):
  *
  *   strand chain  each strand the statement wrote: a ring pair started from
  *                 (k0, k1, strand), takes where its bytes start (8 bytes),
@@ -82,7 +82,7 @@ typedef struct __attribute__((packed)) {
  *                 (d0, d1, length, index); the Even-Mansour key sandwich;
  *                 the 20 bytes out are the sign
  *
- * signs.hdgl: "HDGLSIGN", u32 version 2, u32 strands, then one record per
+ * signs.hdgl: "HDGLSIGN", u32 version 3, u32 strands, then one record per
  * statement: u64 number | u32 k | k x (u32 strand, u64 start, u64 length) |
  * sign[20] | whole[8]. "whole" is the same mix under the empty secret over the
  * record's other bytes: it tells a record torn by a crash (the last one: an
@@ -90,7 +90,7 @@ typedef struct __attribute__((packed)) {
  * (nothing loads).
  * ------------------------------------------------------------------------- */
 #define _SG_MAGIC  "HDGLSIGN"
-#define _SG_VER    2                        /* 2: the Z[phi] mix */
+#define _SG_VER    3                        /* 3: the multiply-free Z[phi] mix */
 #define _SG_HDR    16
 #define _SG_SIGN   20
 

@@ -15,10 +15,10 @@
 ; statement is checked; any altered byte or a wrong secret: nothing loads,
 ; writes refused. A statement that did not finish is cut off.
 ;
-; The mix (hdgl_phimix.h): pure Z[phi] / 2^64, the pair (a,b) = a*phi + b with
-; SCALE_PHI (a,b)->(a+b,a) and the norm b*b + a*b - a*a, words of 4 bytes
-; little end. Plainly: a digital checksum keyed by a shared secret, built
-; from the ring's operators; no outside cryptanalysis.
+; The mix (hdgl_phimix.h): the Z[phi] ladder mod 2^64, the pair (a,b) = a*phi + b
+; with SCALE_PHI (a,b)->(a+b,a) and FOLD (add-rotate-xor), no multiply; words
+; of 4 bytes little end. Plainly: a digital checksum keyed by a shared secret;
+; no outside cryptanalysis.
 ;
 ; Register use (hosted and internal): System V. Arguments rdi rsi rdx rcx r8
 ; r9, result rax, rbx rbp r12-r15 kept. phi-neutral: mov, not xor, to zero.
@@ -74,7 +74,7 @@
 %define L_LEN   32          ; bytes taken in
 %define S_ON    40          ; the statement wrote this strand
 %define SS_SIZE 48
-%define SG_HDR  16          ; "HDGLSIGN", u32 version 2, u32 strands
+%define SG_HDR  16          ; "HDGLSIGN", u32 version 3, u32 strands
 
 ; record (128 bytes)
 %define R_PHI   0
@@ -154,31 +154,33 @@ section .text
 ; ════════════════════════════════════════════════════════════════════════════
 ; THE MIX: pure Z[phi] / 2^64 (hdgl_phimix.h)
 ; ════════════════════════════════════════════════════════════════════════════
-; A pair (a, b) is a*phi + b, every word wrapping mod 2^64. phi is never
-; written down; the rule phi^2 = phi + 1 gives the two operators:
+; A pair (a, b) is a*phi + b, every word wrapping mod 2^64. phi is carried,
+; never computed. No multiply anywhere: add, mov, rol, xor.
 ;   SCALE_PHI  (a, b) -> (a + b, a)
-;   NORM       N(a, b) = b*b + a*b - a*a  =  b*(a + b) - a*a
-; plus rol and xor with the key pair (k0, k1). add, mov, imul, sub, rol, xor.
+;   FOLD       b ^= rol(a,21); a += rol(b,13) + k; b ^= rol(a,34); a += b
 
 %macro PM_SCALE 3                       ; (%1, %2) -> (%1 + %2, %1); clobbers %3
     lea  %3, [%1 + %2]
     mov  %2, %1
     mov  %1, %3
 %endmacro
-%macro PM_NORM 4                        ; %3 = N(%1, %2); clobbers %4
-    lea  %3, [%1 + %2]
-    imul %3, %2
+%macro PM_FOLD 4                        ; FOLD(%1, %2, k = %3); clobbers %4
     mov  %4, %1
-    imul %4, %1
-    sub  %3, %4
+    rol  %4, 21
+    xor  %2, %4
+    mov  %4, %2
+    rol  %4, 13
+    add  %1, %4
+    add  %1, %3
+    mov  %4, %1
+    rol  %4, 34
+    xor  %2, %4
+    add  %1, %2
 %endmacro
 %macro PM_WORD 0                        ; rax = word into (r8, r9), r10 = k1; clobbers r11
     xor  r8, rax
     PM_SCALE r8, r9, rax
-    PM_NORM r8, r9, rax, r11
-    add  rax, r10
-    rol  rax, 31
-    xor  r9, rax
+    PM_FOLD r8, r9, r10, r11
 %endmacro
 
 
@@ -224,20 +226,17 @@ section .text
 .pk_x:
     xor  r8, rax
     PM_SCALE r8, r9, rax
-    PM_NORM r8, r9, rax, rdx
-    rol  rax, 31
-    xor  r8, rax
+    PM_FOLD r8, r9, 0, rax
     PM_SCALE r8, r9, rax
     jmp  .pk_w
 .pk_f:
-    mov  ecx, 8
+    mov  ebx, 0
 .pk_fr:
     PM_SCALE r8, r9, rax
-    PM_NORM r8, r9, rax, rdx
-    rol  rax, 29
-    xor  r8, rax
-    dec  ecx
-    jnz  .pk_fr
+    PM_FOLD r8, r9, rbx, rax
+    inc  ebx
+    cmp  ebx, 8
+    jb   .pk_fr
     mov  [rdi], r8
     mov  [rdi + 8], r9
     add  rsp, 8
@@ -254,9 +253,7 @@ section .text
     mov  ecx, 4
 .pci:
     PM_SCALE r8, r9, rax
-    PM_NORM r8, r9, rax, r10
-    rol  rax, 31
-    xor  r8, rax
+    PM_FOLD r8, r9, [rsi], r10
     dec  ecx
     jnz  .pci
     mov  [rdi + C_A], r8
@@ -336,10 +333,7 @@ section .text
     mov  ebx, 0
 .pcz_r:
     PM_SCALE r8, r9, rax
-    PM_NORM r8, r9, rax, rdx
-    xor  rax, rbx
-    rol  rax, 29
-    xor  r8, rax
+    PM_FOLD r8, r9, rbx, rax
     inc  ebx
     cmp  ebx, 6
     jb   .pcz_r
@@ -381,14 +375,8 @@ section .text
 .psr_l:
     PM_SCALE r8, r9, rax
     PM_SCALE r10, r11, rax
-    PM_NORM r8, r9, rbx, rax            ; n0
-    PM_NORM r10, r11, r12, rax          ; n1
-    add  r12, [rsi]
-    rol  r12, 31
-    xor  r8, r12
-    add  rbx, [rsi + 8]
-    rol  rbx, 27
-    xor  r10, rbx
+    PM_FOLD r8, r11, [rsi], rax         ; the pairs cross
+    PM_FOLD r10, r9, [rsi + 8], rax
     dec  ecx
     jnz  .psr_l
 .psr_d:
@@ -801,7 +789,7 @@ section .text
     mov  rax, [.hz_magic]
     cmp  [r12], rax
     jne  .gk_ret
-    cmp  dword [r12 + 8], 2
+    cmp  dword [r12 + 8], 3
     jne  .gk_ret
     mov  eax, [rbx + H_N]
     cmp  [r12 + 12], eax
@@ -1929,7 +1917,7 @@ section .text
     jae  .bt_cut
     mov  rax, [.hz_magic]
     mov  [rsp + BT_HDR], rax
-    mov  dword [rsp + BT_HDR + 8], 2
+    mov  dword [rsp + BT_HDR + 8], 3
     mov  eax, [rbx + H_N]
     mov  [rsp + BT_HDR + 12], eax
     mov  rdi, rbx
